@@ -437,14 +437,22 @@ def _aggregate(words: list[dict]) -> dict:
                 sums[key] += value
                 counts[key] += 1
 
+    known = sum(1 for w in words if w.get("known"))
+
     dominant = None
     if emotion_hits:
         name, score = max(totals.items(), key=lambda kv: kv[1])
         dominant = {"name": name, "score": round(score / emotion_hits, 4)}
 
+    # Le parole funzionali (articoli, preposizioni) non sono nel lessico e non
+    # devono abbassare la copertura: il rapporto e' sui contenuti.
+    content = sum(1 for w in words if not w.get("function"))
+
     return {
         "words": len(words),
-        "known": sum(1 for w in words if w.get("known")),
+        "content": content,
+        "known": known,
+        "known_ratio": round(known / content, 4) if content else None,
         "emotion": dominant,
         "emotions": {k: round(v / emotion_hits, 4) for k, v in totals.items()} if emotion_hits else {},
         **{key: (round(sums[key] / counts[key], 3) if counts[key] else None) for key in sums},

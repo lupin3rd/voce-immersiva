@@ -122,6 +122,7 @@ class Pipeline:
         self.ready = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._generation = 0
         self._recorder = None
         self._executor = None
         self._last_partial = ""
@@ -132,15 +133,29 @@ class Pipeline:
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="stt", daemon=True)
+        stop_event, generation = self._next_generation()
+        self._thread = threading.Thread(
+            target=self._run, args=(stop_event, generation), name="stt", daemon=True
+        )
         self._thread.start()
+
+    def _next_generation(self) -> tuple[threading.Event, int]:
+        """Nuovo evento di stop + numero di generazione per il thread.
+
+        La generazione serve a non farsi sovrascrivere lo stato da un thread
+        vecchio che non e' riuscito a uscire entro il timeout di stop().
+        """
+        self._generation += 1
+        return self._stop, self._generation
 
     def stop(self, timeout: float = 8.0) -> None:
         """Chiude il recorder e aspetta che il thread di trascrizione esca.
 
         Il thread gira su `recorder.text(...)`: la shutdown del recorder lo
         sblocca. Se dopo `timeout` è ancora vivo lo diciamo, invece di fingersi
-        chiusi (il thread è daemon, quindi non tiene in vita il processo).
+        chiusi (il thread è daemon, quindi non tiene in vita il processo). La
+        chiusura del recorder avviene comunque nel `finally` di `_run`, cosi'
+        copre anche lo stop durante il caricamento del modello.
         """
         self._stop.set()
         if self._recorder is not None:
@@ -158,6 +173,32 @@ class Pipeline:
             self._thread.join(timeout=timeout)
             if self._thread.is_alive():
                 log.warning("il thread di trascrizione non si e' chiuso entro %.0fs", timeout)
+        self._thread = None
+
+    def restart_input(self, device: int | None, timeout: float = 8.0) -> None:
+        """Riapre il microfono su un altro dispositivo, senza ricaricare il modello.
+
+        Serve una nuova `AudioToTextRecorder`, non un nuovo modello:
+        `_build_recorder` riusa l'executor già caldo. E' la differenza tra un
+        cambio istantaneo e 5-10 s di attesa.
+        """
+        self.stop(timeout=timeout)
+        self.config.input_device = device
+        self.ready = False
+        self._last_partial = ""
+        self._last_final = ""
+        self._t_start = 0.0
+        self._t_stop = 0.0
+        self._partial_seen = False
+        # stop() ha settato il vecchio evento: ne serve uno nuovo per ripartire.
+        # Ogni thread cattura il proprio evento, cosi' un riavvio non puo'
+        # risvegliare il ciclo precedente.
+        self._stop = threading.Event()
+        stop_event, generation = self._next_generation()
+        self._thread = threading.Thread(
+            target=self._run, args=(stop_event, generation), name="stt", daemon=True
+        )
+        self._thread.start()
 
     def _emit(self, event: dict) -> None:
         try:
@@ -176,15 +217,16 @@ class Pipeline:
         cfg = self.config
         # il nostro executor gira in un thread del processo principale: carica il
         # modello e lo riscalda prima di aprire il microfono
-        self._executor = WhisperExecutor(
-            model=cfg.model,
-            device=cfg.device,
-            compute_type=cfg.compute_type,
-            beam_size=cfg.beam_size,
-            language=cfg.language,
-            initial_prompt=cfg.initial_prompt,
-        )
-        self._executor.warmup()
+        if self._executor is None:
+            self._executor = WhisperExecutor(
+                model=cfg.model,
+                device=cfg.device,
+                compute_type=cfg.compute_type,
+                beam_size=cfg.beam_size,
+                language=cfg.language,
+                initial_prompt=cfg.initial_prompt,
+            )
+            self._executor.warmup()
 
         kwargs = {
             "model": cfg.model,
@@ -217,18 +259,36 @@ class Pipeline:
             kwargs["initial_prompt"] = cfg.initial_prompt
         return AudioToTextRecorder(**kwargs)
 
-    def _run(self) -> None:
+    def _run(self, stop_event: threading.Event, generation: int) -> None:
+        recorder = None
         try:
             self._set_state("loading")
-            self._recorder = self._build_recorder()
+            recorder = self._build_recorder()
+            if stop_event.is_set() or generation != self._generation:
+                return  # stop (o riavvio) richiesto durante il caricamento
+            self._recorder = recorder
             self.ready = True
             self._set_state("listening")
-            while not self._stop.is_set():
-                self._recorder.text(self._on_final)
+            while not stop_event.is_set():
+                recorder.text(self._on_final)
         except Exception as exc:  # pragma: no cover - dipende dall'hardware
             log.exception("pipeline interrotta")
-            self._emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
-            self._set_state("error")
+            if generation == self._generation:
+                self._emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+                self._set_state("error")
+        finally:
+            # il recorder appartiene a questo thread: chiuderlo qui copre anche
+            # lo stop durante il caricamento, quando `_recorder` non era ancora
+            # assegnato e stop() non poteva sbloccarlo
+            if generation == self._generation:
+                self.ready = False
+                if self._recorder is recorder:
+                    self._recorder = None
+            if recorder is not None:
+                try:
+                    recorder.shutdown()
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------ callbacks
     def _on_vad_start(self) -> None:

@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from RealtimeSTT.engines import TranscriptionInfo, TranscriptionResult
+if TYPE_CHECKING:  # solo per i tipi: i test della logica pura non caricano torch
+    from RealtimeSTT.engines import TranscriptionResult
 
 
 @dataclass
@@ -169,6 +171,8 @@ class WhisperExecutor:
         use_prompt: bool = True,
         **options,
     ) -> TranscriptionResult:
+        from RealtimeSTT.engines import TranscriptionInfo, TranscriptionResult
+
         # Le soglie native di faster-whisper *scartano* i segmenti: se le
         # lasciassimo attive perderemmo il motivo dello scarto. Le teniamo
         # permissive e giudichiamo noi, così la GUI può dire perché.

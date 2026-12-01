@@ -9,24 +9,23 @@ from pathlib import Path
 
 
 def list_devices() -> int:
-    import pyaudio
+    from .audio_devices import list_input_devices
 
-    pa = pyaudio.PyAudio()
     try:
-        default = pa.get_default_input_device_info()
-    except OSError:
-        default = None
-    print(f"{'idx':>3}  {'ch':>2}  {'sr':>6}  nome")
-    for i in range(pa.get_device_count()):
-        info = pa.get_device_info_by_index(i)
-        if info.get("maxInputChannels", 0) < 1:
-            continue
-        mark = "*" if default and default.get("index") == i else " "
+        devices = list_input_devices()
+    except Exception as exc:
+        print(f"impossibile elencare i dispositivi: {type(exc).__name__}: {exc}")
+        return 1
+    if not devices:
+        print("nessun ingresso audio trovato")
+        return 0
+    print(f"{'idx':>3}  {'ch':>2}  {'sr':>6}  {'host':<16} nome")
+    for device in devices:
+        mark = "*" if device.default else " "
         print(
-            f"{mark}{i:>3}  {int(info['maxInputChannels']):>2}  "
-            f"{int(info['defaultSampleRate']):>6}  {info['name'][:52]}"
+            f"{mark}{device.index:>3}  {device.channels:>2}  {device.sample_rate:>6}  "
+            f"{device.host_api_name[:16]:<16} {device.name[:48]}"
         )
-    pa.terminate()
     return 0
 
 

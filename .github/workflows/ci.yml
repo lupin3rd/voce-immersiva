@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12"]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Solo dipendenze leggere: la logica pura (giudizio, lessici, fonologia,
+      # OSC, ciclo di vita del recorder) non deve tirare dentro torch.
+      # I test che richiedono fastapi/httpx si auto-saltano se mancano.
+      - name: dipendenze
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pytest ruff fastapi httpx
+
+      - name: lint
+        run: python -m ruff check app tests
+
+      - name: test
+        run: python -m pytest

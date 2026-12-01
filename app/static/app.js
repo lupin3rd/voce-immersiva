@@ -58,6 +58,9 @@ const el = {
   oscHost: $("oscHost"),
   oscPort: $("oscPort"),
   midiPort: $("midiPort"),
+  audioDevice: $("audioDevice"),
+  audioStatus: $("audioStatus"),
+  audioRefresh: $("audioRefresh"),
   sendPartials: $("sendPartials"),
 };
 
@@ -289,7 +292,8 @@ function renderAggregate(agg) {
     gauge("arousal", agg.arousal, 0, 9),
     gauge("concretezza", agg.concreteness, 1, 9),
   );
-  el.sCover.textContent = `parole note ${agg.known}/${agg.words}`;
+  const content = agg.content ?? agg.words ?? 0;
+  el.sCover.textContent = `parole note ${agg.known ?? 0}/${content}`;
 }
 
 // ---------------------------------------------------------------- metrics
@@ -539,6 +543,7 @@ function toggleDrawer(open) {
   el.routeOpen.classList.toggle("on", open);
   if (open && !route.loaded) loadRouting();
   if (open && route.loaded) refreshPorts();
+  if (open) loadAudio();
 }
 
 // ------------------------------------------------------------------ reti
@@ -810,6 +815,74 @@ async function refreshPorts() {
   }
 }
 
+// --------------------------------------------------------- ingresso audio
+// L'elenco arriva dal server: ogni voce porta con se' l'host API, perche' su
+// Windows lo stesso microfono compare piu' volte (MME, DirectSound, WASAPI).
+async function loadAudio() {
+  el.audioStatus.textContent = "leggo i dispositivi…";
+  try {
+    const res = await fetch("/api/audio");
+    const data = await res.json();
+    const select = el.audioDevice;
+    select.replaceChildren();
+
+    const auto = document.createElement("option");
+    auto.value = "";
+    auto.textContent = "predefinito di sistema";
+    select.append(auto);
+
+    for (const device of data.devices || []) {
+      const option = document.createElement("option");
+      option.value = String(device.index);
+      option.textContent = device.label || `${device.name} · ${device.host_api_name}`;
+      select.append(option);
+    }
+    select.value =
+      data.current === null || data.current === undefined ? "" : String(data.current);
+
+    if (data.error) {
+      el.audioStatus.textContent = `driver audio non disponibile: ${data.error}`;
+      select.disabled = true;
+    } else if (data.mode === "demo") {
+      el.audioStatus.textContent = "modalità demo: l'ingresso è simulato";
+      select.disabled = true;
+    } else if (!data.devices || !data.devices.length) {
+      el.audioStatus.textContent = "nessun ingresso trovato: attacca il microfono e premi aggiorna";
+      select.disabled = false;
+    } else {
+      el.audioStatus.textContent = `${data.devices.length} ingressi · il cambio riapre il microfono senza ricaricare il modello`;
+      select.disabled = false;
+    }
+  } catch (err) {
+    el.audioStatus.textContent = `errore nel leggere i dispositivi: ${err}`;
+  }
+}
+
+async function switchAudio(index) {
+  el.audioDevice.disabled = true;
+  el.audioStatus.textContent = "riapro il microfono…";
+  try {
+    const res = await fetch("/api/audio", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ index }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      el.audioStatus.textContent =
+        index === null ? "ingresso predefinito attivo" : `ingresso ${index} attivo`;
+    } else {
+      el.audioStatus.textContent = `cambio rifiutato: ${data.error || "errore"}`;
+      await loadAudio(); // riallinea la select al valore reale
+    }
+  } catch (err) {
+    el.audioStatus.textContent = `cambio fallito: ${err}`;
+    await loadAudio();
+  } finally {
+    el.audioDevice.disabled = false;
+  }
+}
+
 function routeValues(signals, force = false) {
   if (signals) Object.assign(route.values, signals);
   if (!route.loaded || (!signals && !force)) return;
@@ -830,6 +903,12 @@ function routeValues(signals, force = false) {
 el.routeOpen.addEventListener("click", () => toggleDrawer(!route.open));
 el.routeClose.addEventListener("click", () => toggleDrawer(false));
 el.routeScrim.addEventListener("click", () => toggleDrawer(false));
+
+el.audioRefresh.addEventListener("click", () => loadAudio());
+el.audioDevice.addEventListener("change", () => {
+  const raw = el.audioDevice.value;
+  switchAudio(raw === "" ? null : Number(raw));
+});
 
 el.oscHost.addEventListener("input", () => {
   route.globals.osc.host = el.oscHost.value.trim() || "127.0.0.1";

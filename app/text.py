@@ -17,7 +17,7 @@ SONORANTS = set("lmnr")
 
 # Dittonghi/trittonghi frequenti: contano come un solo nucleo sillabico.
 DIPHTHONGS = {
-    "ai", "au", "ei", "eu", "ie", "io", "iu", "oi", "ou", "ua", "ue", "ui", "uo",
+    "ai", "au", "ei", "eu", "ia", "ie", "io", "iu", "oi", "ou", "ua", "ue", "ui", "uo",
     "iai", "iei", "uoi", "iuo", "aiu",
 }
 
@@ -25,13 +25,24 @@ _WORD_RE = re.compile(r"[a-zàèéìòóù]+", re.IGNORECASE)
 
 
 def _nuclei(cluster: str) -> int:
-    """Numero di nuclei vocalici in un gruppo di vocali contigue."""
-    if len(cluster) <= 1:
-        return 1
-    if cluster in DIPHTHONGS:
-        return 1
-    # Iato: vocali adiacenti che non formano dittongo (es. "a-e" in "paese")
-    return 1 + sum(1 for i in range(len(cluster) - 1) if cluster[i : i + 2] not in DIPHTHONGS)
+    """Numero di nuclei vocalici in un gruppo di vocali contigue.
+
+    Segmentazione golosa da sinistra: si consuma prima il trittongo, poi il
+    dittongo, altrimenti una vocale. Cosi' "aio" (a-io) vale 2 e non 1, mentre
+    "zio" resta 1: contare le coppie adiacenti non basta, perche' una vocale puo'
+    appartenere a due dittonghi diversi ("ai" e "io" in "aio").
+    """
+    count = 0
+    i = 0
+    while i < len(cluster):
+        count += 1
+        if cluster[i : i + 3] in DIPHTHONGS:
+            i += 3
+        elif cluster[i : i + 2] in DIPHTHONGS:
+            i += 2
+        else:
+            i += 1
+    return count
 
 
 def syllables(word: str) -> int:

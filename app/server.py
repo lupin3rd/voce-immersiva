@@ -19,6 +19,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .audio_devices import describe, list_input_devices
 from .lexicons import Analyzer, Lexicon
 from .outbound import Router, extract
 from .outbound import default_path as default_routing_path
@@ -80,6 +81,16 @@ def create_app(
     analyzer = Analyzer(lexicons)
     pipeline: Pipeline | None = None
     router: Router | None = Router(routing_path or default_routing_path()) if outbound else None
+
+    def current_input() -> int | None:
+        """Indice del dispositivo in uso (config viva se il pipeline esiste)."""
+        return pipeline.config.input_device if pipeline is not None else config.input_device
+
+    def collect_devices() -> tuple[list, str | None]:
+        try:
+            return list_input_devices(), None
+        except Exception as exc:  # driver assente, PortAudio non inizializzabile
+            return [], f"{type(exc).__name__}: {exc}"
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -167,6 +178,7 @@ def create_app(
                         "language": config.language,
                         "device": config.device,
                         "compute_type": config.compute_type,
+                        "input_device": current_input(),
                     },
                     "lexicons": lexicons.stats,
                     "analyzer": analyzer.model_name,
@@ -199,6 +211,7 @@ def create_app(
                 "clients": len(hub.clients),
                 "ready": pipeline.ready if pipeline is not None else True,
                 "state": pipeline.state if pipeline is not None else "demo",
+                "input_device": current_input(),
                 "lexicons": lexicons.stats,
             }
         )
@@ -221,6 +234,55 @@ def create_app(
         if router is None:
             return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
         return JSONResponse(router.test(str(payload.get("signal") or "")))
+
+    @app.get("/api/audio")
+    async def get_audio() -> JSONResponse:
+        """Dispositivi di ingresso disponibili + quello in uso.
+
+        L'enumerazione apre e chiude una sua istanza PyAudio: è veloce ma
+        tocca il driver, quindi gira fuori dal loop asyncio.
+        """
+        devices, error = await asyncio.to_thread(collect_devices)
+        return JSONResponse(
+            {
+                "ok": True,
+                "mode": app.state.mode,
+                "current": current_input(),
+                "devices": [{**d.as_dict(), "label": d.label()} for d in devices],
+                "error": error,
+            }
+        )
+
+    @app.post("/api/audio")
+    async def set_audio(payload: dict) -> JSONResponse:
+        """Cambia microfono a caldo. Un `null` torna al dispositivo predefinito."""
+        if pipeline is None:
+            return JSONResponse(
+                {"ok": False, "error": "modalità demo: nessun ingresso audio da cambiare"}, 409
+            )
+
+        raw = payload.get("index")
+        if raw in (None, "", "default"):
+            index: int | None = None
+        else:
+            try:
+                index = int(raw)
+            except (TypeError, ValueError):
+                return JSONResponse({"ok": False, "error": f"indice non valido: {raw!r}"}, 400)
+
+        devices, error = await asyncio.to_thread(collect_devices)
+        if index is not None and describe(index, devices) is None:
+            detail = f" ({error})" if error else ""
+            return JSONResponse(
+                {"ok": False, "error": f"dispositivo {index} non disponibile{detail}"}, 404
+            )
+
+        try:
+            await asyncio.to_thread(pipeline.restart_input, index)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+
+        return JSONResponse({"ok": True, "current": index, "state": pipeline.state})
 
     @app.post("/api/reset")
     async def reset() -> JSONResponse:

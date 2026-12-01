@@ -126,7 +126,24 @@ comportamento anche da terminale.
 | `--routing` | `data/routing.json` | file di configurazione dell'instradamento |
 
 Endpoint utili: `GET /health`, `POST /api/reset`, `WS /ws`,
-`GET/PUT /api/routing`, `POST /api/routing/test`.
+`GET/PUT /api/routing`, `POST /api/routing/test`,
+`GET/POST /api/audio` (dispositivi di ingresso).
+
+### Scegliere l'ingresso audio dalla GUI
+
+Non serve riavviare con `--mic`: il pannello **instradamento** (pulsante in
+altro a destra) ha in cima la sezione **ingresso audio**.
+
+- l'elenco si popola dal server e mostra **host API** e specifiche: su Windows
+  lo stesso microfono compare più volte (MME, DirectSound, WASAPI) e questa è
+  l'unica differenza visibile tra le voci;
+- **aggiorna** rilegge i dispositivi: attacca la scheda USB, premi aggiorna,
+  scegli — senza chiudere l'app;
+- il cambio **riapre solo il microfono**, non il modello: l'executor whisper
+  resta caldo (altrimenti ogni cambio costerebbe 5-10 s);
+- **predefinito di sistema** torna al comportamento di `--mic` assente.
+
+Da riga di comando l'elenco è lo stesso: `.venv/bin/voce --list-devices`.
 
 Per capire perché una frase è stata scartata, senza microfono:
 
@@ -398,6 +415,24 @@ contato. Su Linux la porta può essere un dispositivo reale o una porta virtuale
    italiano, posizione nel testo ±150-300 ms. È il punto di non ritorno.
 5. **Registrazione dei log** (cosa ha sentito / cosa ha mostrato) per la
    rifinitura in prova e per lo "strato 4" (lo scarto).
+
+---
+
+## Sviluppo: test e lint
+
+La logica pura (giudizio del filtro, lessici, fonologia, OSC, ciclo di vita del
+recorder) è coperta da test che **non richiedono microfono né modello**:
+
+```bash
+.venv/bin/python -m pytest      # ~70 test, un secondo
+.venv/bin/python -m ruff check app tests
+```
+
+Per questo `app/asr.py` importa `RealtimeSTT` solo dentro `transcribe()` (i tipi
+restano sotto `TYPE_CHECKING`): i test non tirano dentro `torch`. La CI
+(`.github/workflows/ci.yml`) gira su **Ubuntu e Windows** con sole dipendenze
+leggere (`numpy`, `pytest`, `fastapi`, `httpx`); i test HTTP si auto-saltano se
+`fastapi` non c'è.
 
 ---
 

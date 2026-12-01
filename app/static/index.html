@@ -74,6 +74,15 @@
     <button class="btn" id="routeClose">chiudi</button>
   </header>
 
+  <div class="drawer-audio">
+    <div class="drawer-audio-head">
+      <span class="eyebrow">ingresso audio</span>
+      <button class="btn" id="audioRefresh" title="rileggi i dispositivi (dopo aver attaccato una scheda USB)">aggiorna</button>
+    </div>
+    <label class="field wide"><span>microfono / scheda</span><select id="audioDevice"></select></label>
+    <p class="drawer-sub" id="audioStatus">—</p>
+  </div>
+
   <div class="drawer-globals">
     <label class="field"><span>OSC host</span><input id="oscHost" spellcheck="false" /></label>
     <label class="field"><span>porta OSC</span><input id="oscPort" type="number" min="1" max="65535" /></label>

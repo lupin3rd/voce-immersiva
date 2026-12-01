@@ -167,7 +167,11 @@ def extract(event: dict) -> dict[str, float | None]:
     metrics = event.get("metrics") or {}
     words = event.get("words") or []
     if aggregate and aggregate.get("known_ratio") is None:
-        total = aggregate.get("words") or 0
+        # fallback per eventi senza il calcolo di _aggregate: il denominatore
+        # sono le parole di contenuto, non tutti i token.
+        total = aggregate.get("content")
+        if total is None:
+            total = aggregate.get("words") or 0
         aggregate["known_ratio"] = (aggregate.get("known") or 0) / total if total else None
 
     # ogni segnale "parola" prende l'ultima parola che ha davvero quel campo
