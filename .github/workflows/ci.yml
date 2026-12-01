@@ -30,7 +30,7 @@ jobs:
           python -m pip install numpy pytest ruff fastapi httpx
 
       - name: lint
-        run: python -m ruff check app tests
+        run: python -m ruff check app tests scripts
 
       - name: test
         run: python -m pytest

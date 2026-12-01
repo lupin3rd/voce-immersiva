@@ -49,6 +49,13 @@ def _build_gate(args):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # RealtimeSTT avvia il recorder con multiprocessing in modalità "spawn".
+    # Dentro un eseguibile congelato (PyInstaller) senza questa riga il processo
+    # figlio rilancia l'app e si moltiplica: deve essere la prima cosa di main().
+    import multiprocessing
+
+    multiprocessing.freeze_support()
+
     parser = argparse.ArgumentParser(
         prog="voce",
         description="Trascrizione italiana in tempo reale con profilo lessicale delle parole.",

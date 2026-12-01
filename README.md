@@ -123,7 +123,13 @@ comportamento anche da terminale.
 | `--demo` | — | trascrizione finta, utile per lavorare sulla GUI |
 | `--no-console` | — | niente prompt interattivo (systemd, docker, pipe) |
 | `--no-outbound` | — | disattiva OSC/MIDI (solo GUI) |
-| `--routing` | `data/routing.json` | file di configurazione dell'instradamento |
+| `--routing` | cartella dati utente | file di configurazione dell'instradamento |
+
+La configurazione scrivibile (instradamento) va nella cartella dati utente
+— `%LOCALAPPDATA%\voce-immersiva` su Windows, `~/.local/share/voce-immersiva`
+su Linux — non accanto al pacchetto: in un bundle quella cartella è di sola
+lettura. Override: `VOCE_ROUTING`, `VOCE_DATA`, `VOCE_LEXICONS`.
+I lessici (sola lettura) restano in `data/lexicons` o in `VOCE_LEXICONS`.
 
 Endpoint utili: `GET /health`, `POST /api/reset`, `WS /ws`,
 `GET/PUT /api/routing`, `POST /api/routing/test`,
@@ -330,7 +336,8 @@ gruppi: `frase`, `parola`, `motore`.
 4. `↗` manda una prova subito: è il modo per capire se il ricevente è in ascolto
    prima di andare in scena.
 
-La configurazione si salva da sola in `data/routing.json` e vale al riavvio.
+La configurazione si salva da sola nella cartella dati utente
+(`routing.json`) e vale al riavvio.
 Verifica senza microfono né hardware:
 
 ```bash

@@ -586,4 +586,7 @@ def _sanitize_globals(globals_: dict) -> dict:
 
 
 def default_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "data" / "routing.json"
+    """Dove salvare l'instradamento: cartella utente, non accanto al pacchetto."""
+    from .paths import routing_path
+
+    return routing_path()

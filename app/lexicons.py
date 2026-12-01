@@ -13,10 +13,11 @@ SUBTLEX-IT Gimenes & New (2015), OSF zg7sc — CC BY-SA
 from __future__ import annotations
 
 import gzip
-import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .paths import lexicons_dir
 
 EMOTIONS = ("gioia", "tristezza", "rabbia", "paura", "fiducia", "disgusto", "sorpresa", "attese")
 
@@ -65,7 +66,7 @@ def _morph_candidates(word: str) -> list[str]:
             out.append(word[: -len(suffix)] + ending)
     return out
 
-DEFAULT_DIR = Path(__file__).resolve().parent.parent / "data" / "lexicons"
+DEFAULT_DIR = lexicons_dir()
 
 # Parti del discorso che non portano contenuto lessicale: niente colore emotivo.
 FUNCTION_POS = frozenset({"DET", "ADP", "CCONJ", "SCONJ", "PRON", "AUX", "PART", "PUNCT", "NUM", "SYM", "X"})
@@ -118,7 +119,7 @@ class Lexicon:
     """Tabella unica lemma:pos -> Entry, piu' frequenze per forma superficiale."""
 
     def __init__(self, directory: Path | None = None) -> None:
-        self.dir = Path(directory or os.environ.get("VOCE_LEXICONS") or DEFAULT_DIR)
+        self.dir = Path(directory) if directory else lexicons_dir()
         self.entries: dict[str, Entry] = {}
         self.form_zipf: dict[str, float] = {}
         self.lemma_zipf: dict[str, float] = {}

@@ -8,6 +8,7 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "spacy>=3.8",
+    "platformdirs>=4.0",
 ]
 
 [project.optional-dependencies]
