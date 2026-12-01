@@ -300,11 +300,19 @@ modello spaCy, il programma funziona lo stesso (tokenizzatore banale, niente POS
 
 Tutti offline, deterministici, caricati in ~0,4 s, nessuna GPU.
 
-| Risorsa | Cosa dà | Copertura | Licenza |
+| Risorsa | Cosa dà | Copertura | Licenza (verificata alla fonte) |
 |---|---|---|---|
-| [ItEM](https://github.com/Unipisa/ItEM) (Passaro & Lenci) | 8 emozioni di Plutchik per lemma | 29.999 lemmi | CC BY-NC-SA |
-| [ANEW-It](https://osf.io/eu7a3/) (Montefinese et al. 2014) | valenza, arousal, dominanza, concretezza, immaginabilità, familiarità | 1.121 parole | uso di ricerca |
-| [SUBTLEX-IT](https://osf.io/zg7sc) (Gimenes & New) | frequenza d'uso (zipf) per forma e per lemma | 505.101 forme | CC BY-SA |
+| [ItEM](https://github.com/Unipisa/ItEM) (Passaro & Lenci) | 8 emozioni di Plutchik per lemma | 29.999 lemmi | **nessuna licenza esplicita**: il repo non ha `LICENSE` e il README non ne parla → tutti i diritti riservati |
+| [ANEW-It](https://osf.io/eu7a3/) (Montefinese et al. 2014) | valenza, arousal, dominanza, concretezza, immaginabilità, familiarità | 1.121 parole | **nessuna licenza sul progetto OSF**; l'articolo Springer ha solo la licenza TDM. Uso di ricerca, ridistribuzione da autorizzare |
+| [SUBTLEX-IT](https://osf.io/zg7sc) (Gimenes & New) | frequenza d'uso (zipf) per forma e per lemma | 505.101 forme | **CC BY-NC-SA** (`license.txt` nel progetto OSF) → **non commerciale**, con attribuzione e share-alike |
+
+> **Attenzione per la distribuzione.** Nessuno dei tre lessici può essere
+> ridistribuito senza autorizzazione in un prodotto commerciale. SUBTLEX-IT
+> consente la ridistribuzione solo **non commerciale**. Per un installer
+> pubblico: non includere i lessici nel bundle, oppure ottieni un permesso
+> scritto dagli autori. L'app funziona anche senza lessici (il profilo
+> lessicale resta vuoto) e `scripts/fetch_resources.py` li scarica alla fonte
+> su richiesta dell'utente. Vedi `scripts/bundle/README.md`.
 
 I file grezzi stanno in `data/raw/`, quelli normalizzati in `data/lexicons/`
 (entrambi fuori da git). Per aggiornarli: `python scripts/fetch_resources.py --force`.

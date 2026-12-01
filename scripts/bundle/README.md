@@ -91,5 +91,7 @@ e non scaricato.
 - `libportaudio.so.2` è nel bundle; `libasound.so.2` viene dal sistema (o dal
   bundle se PyInstaller lo raccoglie). Su host con PipeWire/PulseAudio il
   backend ALSA/Pulse funziona tramite la libreria inclusa.
-- Licenze: prima di pubblicare un installer con ItEM/ANEW/SUBTLEX dentro,
+- Licenze: ItEM e ANEW-It non hanno licenza (tutti i diritti riservati), SUBTLEX-IT
+  è CC BY-NC-SA (solo non commerciale). Non spedire i lessici in un installer
+  pubblico senza permesso scritto. La frase seguente è il promemoria originale:
   verificare il permesso di ridistribuzione dei tre lessici.
