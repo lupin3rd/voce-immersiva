@@ -1,14 +1,27 @@
 # Bundle Linux/Windows
 
-Costruisce un'eseguibile **onedir** autoconsistente (Python, dipendenze, lessici,
+Costruisce un pacchetto **onedir** autoconsistente (Python, dipendenze, lessici,
 modello whisper `tiny`, modello spaCy) **senza torch**.
+
+## Decisione: portable, non installer (Windows)
+
+La versione consigliata per Windows è un **portable zip**: niente admin/UAC,
+niente SmartScreen sull'installer, si aggiorna sostituendo la cartella, gira da
+chiavetta USB. L'installer Inno Setup resta come extra opzionale.
+
+Il bundle portable contiene, accanto a `vocew.exe`:
+
+- `Avvia voce.bat` — doppio clic, avvia la GUI senza finestra console;
+- `portable` — marcatore che sposta instradamento e log in `dati/` **accanto
+  all'exe** (non in `%LOCALAPPDATA%`): la cartella è autosufficiente e
+  trasferibile;
+- `LEGGIMI.txt` — istruzioni.
 
 ## Linux
 
 ```bash
-./scripts/bundle/build.sh          # -> dist/voce/voce
-./dist/voce/voce --demo            # GUI senza microfono
-tar -cJf voce-linux-x86_64.tar.xz -C dist voce
+./scripts/bundle/build.sh --zip      # -> dist/voce-linux-x86_64.tar.xz
+./dist/voce/voce --demo              # GUI senza microfono
 ```
 
 Lo script:
@@ -26,13 +39,14 @@ Lo script:
 Su Debian/Ubuntu senza root, gli header PortAudio vengono estratti da
 `scripts/portaudio.sh` in `.portaudio/`.
 
-## Windows
+## Windows (portable)
 
 ```powershell
-python scripts\bundle\build.py          # -> dist\voce\voce.exe
-Compress-Archive -Path dist\voce -DestinationPath voce-windows-x86_64.zip
-ISCC.exe scripts\bundle\voce.iss        # -> dist\voce-immersiva-setup.exe
+python scripts\bundle\build.py --zip    # -> dist\voce-windows-x86_64.zip
 ```
+
+Il build deve girare **su Windows**: non si cross-compila. Poi: scompatta lo zip
+e fai doppio clic su `Avvia voce.bat`. I dati restano in `dati\` nella cartella.
 
 Su Windows non si compila nulla: `PyAudio`, `ctranslate2`, `onnxruntime`,
 `python-rtmidi` e `soundfile` arrivano come wheel con le DLL dentro
@@ -42,16 +56,22 @@ rtmidi sono statici (`_portaudio.pyd`, `_rtmidi.pyd`).
 Il build produce **due** eseguibili:
 
 - `voce.exe` — con console (stato, tasti, log a video);
-- `vocew.exe` — **senza** finestra console: è quello che aprono i collegamenti,
+- `vocew.exe` — **senza** finestra console: è quello che avvia `Avvia voce.bat`,
   stesso programma, GUI nel browser. I suoi stdout/stderr finiscono in
-  `%LOCALAPPDATA%\voce-immersiva\voce.log`, così un avvio fallito è
-  diagnosticabile.
+  `voce.log` (in `dati\` se portable, altrimenti in `%LOCALAPPDATA%\voce-immersiva`),
+  così un avvio fallito è diagnosticabile.
 
-Il build deve girare **su Windows**: non si cross-compila.
+## Installer (opzionale)
 
-- `voce.iss` installa **per-utente** (`PrivilegesRequired=lowest`, niente UAC) e
-  crea collegamenti su `vocew.exe`: doppio clic → si apre la GUI, nessuna
-  finestra nera.
+```powershell
+ISCC.exe scripts\bundle\voce.iss        # -> dist\voce-immersiva-setup.exe
+```
+
+L'installer è **per-utente** (`PrivilegesRequired=lowest`, niente UAC) e crea
+collegamenti su `vocew.exe`. Esclude i file del portable (`portable`, launcher,
+LEGGIMI): un'installazione usa `%LOCALAPPDATA%` per i dati, non la cartella di
+installazione.
+
 - SmartScreen su un installer non firmato mostra un avviso; per una distribuzione
   pulita serve un certificato di firma del codice.
 - Diversi antivirus segnalano i bundle PyInstaller come falsi positivi: è un
@@ -84,6 +104,10 @@ curl -s localhost:8899/api/audio   # dispositivi di ingresso
 `HF_HUB_OFFLINE=1` dimostra che il modello whisper viene letto da `models/tiny`
 e non scaricato.
 
+Per verificare il portable su Windows: controlla che dopo il primo avvio esista
+`dati\routing.json` accanto a `vocew.exe`, e che **non** sia stata creata
+`%LOCALAPPDATA%\voce-immersiva`.
+
 ## Note
 
 - Il modello whisper `tiny` è incluso; `--model small` scarica a runtime nella
@@ -92,6 +116,6 @@ e non scaricato.
   bundle se PyInstaller lo raccoglie). Su host con PipeWire/PulseAudio il
   backend ALSA/Pulse funziona tramite la libreria inclusa.
 - Licenze: ItEM e ANEW-It **non hanno licenza** (tutti i diritti riservati),
-  SUBTLEX-IT è **CC BY-NC-SA** (solo non commerciale). Non spedire i lessici in
-  un installer pubblico senza permesso scritto: per ora il bundle li include
-  perché è uno strumento di sviluppo/prototipo, non un rilascio.
+  SUBTLEX-IT è **CC BY-NC-SA** (solo non commerciale). Per uso privato il bundle
+  li include senza problemi; non spedirli in un installer pubblico senza
+  permesso scritto.

@@ -75,3 +75,36 @@ def test_main_calls_freeze_support_before_parsing(monkeypatch) -> None:
     with pytest.raises(SystemExit):
         main(["--help"])  # argparse esce prima di avviare qualsiasi cosa
     assert called == [True]
+
+
+# --------------------------------------------------------------- portable
+def test_portable_data_dir_none_without_marker(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(paths, "app_dir", lambda: tmp_path)
+    monkeypatch.delenv("VOCE_PORTABLE", raising=False)
+    assert paths.portable_data_dir() is None
+
+
+def test_portable_marker_redirects_user_data(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(paths, "app_dir", lambda: tmp_path)
+    monkeypatch.delenv("VOCE_DATA", raising=False)
+    monkeypatch.delenv("VOCE_PORTABLE", raising=False)
+    (tmp_path / paths.PORTABLE_MARKER).write_text("", encoding="utf-8")
+
+    data = paths.user_data_dir()
+    assert data == tmp_path / paths.PORTABLE_DATA
+    assert data.is_dir()
+
+
+def test_portable_env_is_enough(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(paths, "app_dir", lambda: tmp_path)
+    monkeypatch.delenv("VOCE_DATA", raising=False)
+    monkeypatch.setenv("VOCE_PORTABLE", "1")
+    assert paths.user_data_dir() == tmp_path / paths.PORTABLE_DATA
+
+
+def test_explicit_data_beats_portable(tmp_path, monkeypatch) -> None:
+    explicit = tmp_path / "esplicito"
+    monkeypatch.setattr(paths, "app_dir", lambda: tmp_path)
+    monkeypatch.setenv("VOCE_PORTABLE", "1")
+    monkeypatch.setenv("VOCE_DATA", str(explicit))
+    assert paths.user_data_dir() == explicit

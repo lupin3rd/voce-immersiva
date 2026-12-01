@@ -16,6 +16,7 @@ PortAudio; su Windows si lancia direttamente.
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -137,7 +138,72 @@ def ensure_spacy_model(python: Path, env: dict[str, str]) -> None:
     uv("pip", "install", "--python", str(python), SPACY_MODEL, env=env)
 
 
-def main() -> int:
+def write_portable_files(dist: Path) -> None:
+    """Rende il bundle Windows una versione *portable* a doppio clic.
+
+    - ``portable``: marcatore che sposta i dati in ``dati/`` accanto all'exe,
+      invece di ``%LOCALAPPDATA%`` (vedi app/paths.py);
+    - ``Avvia voce.bat``: avvia ``vocew.exe`` senza finestra console;
+    - ``LEGGIMI.txt``: istruzioni in italiano.
+    """
+    launcher = (
+        "@echo off\r\n"
+        "rem voce immersiva - avvio senza finestra console (GUI nel browser)\r\n"
+        'start "" "%~dp0vocew.exe" %*\r\n'
+    )
+    readme = """voce immersiva - versione portable
+==================================
+
+1. Doppio clic su "Avvia voce.bat".
+2. Il browser si apre su http://127.0.0.1:8848
+   (se non si apre, copia l'indirizzo a mano).
+
+Per chiudere: chiudi la scheda del browser e termina "vocew" dal
+Gestione attivita (oppure usa voce.exe da riga di comando e premi q).
+
+Dati e configurazione
+---------------------
+Questa e' una versione portable: instradamento OSC/MIDI e log stanno
+nella cartella "dati" accanto a questo file, non in %LOCALAPPDATA%.
+Puoi copiare tutta la cartella su un'altra macchina o su una chiavetta
+senza perdere la configurazione.
+
+Microfono / scheda audio
+------------------------
+Apri "audio - instradamento" in alto a destra e scegli l'ingresso.
+Se attacchi una scheda USB dopo l'avvio, premi "aggiorna".
+
+Modelli
+-------
+La trascrizione usa il modello whisper incluso (tiny). Per usarne uno
+piu' preciso: voce.exe --model small (lo scarica al primo avvio).
+"""
+    (dist / "portable").write_text("", encoding="utf-8")
+    (dist / "Avvia voce.bat").write_text(launcher, encoding="ascii", newline="")
+    (dist / "LEGGIMI.txt").write_text(readme, encoding="ascii", newline="\r\n")
+
+
+def package(dist: Path) -> Path:
+    """Crea l'archivio da distribuire: zip su Windows, tar.xz su Linux."""
+    base_name = ROOT / "dist" / ("voce-windows-x86_64" if IS_WIN else "voce-linux-x86_64")
+    fmt = "zip" if IS_WIN else "xztar"
+    archive = shutil.make_archive(str(base_name), fmt, root_dir=str(dist.parent), base_dir=dist.name)
+    print(f"archivio: {archive}")
+    return Path(archive)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Build del bundle onedir di voce immersiva")
+    parser.add_argument(
+        "--zip",
+        action="store_true",
+        help="crea l'archivio portabile in dist/ (zip su Windows, tar.xz su Linux)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     os.chdir(ROOT)
     env = os.environ.copy()
 
@@ -170,11 +236,19 @@ def main() -> int:
         env=build_env,
     )
 
-    exe = ROOT / "dist" / "voce" / ("voce.exe" if IS_WIN else "voce")
-    print(f"\nfatto: {exe}")
+    dist = ROOT / "dist" / "voce"
+    exe = dist / ("voce.exe" if IS_WIN else "voce")
     if not exe.exists():
         print("ERRORE: eseguibile non prodotto", file=sys.stderr)
         return 1
+
+    if IS_WIN:
+        write_portable_files(dist)
+        print(f"portable: {dist / 'Avvia voce.bat'}")
+
+    print(f"\nfatto: {exe}")
+    if args.zip:
+        package(dist)
     return 0
 
 

@@ -59,8 +59,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y portaudio19-dev libportaudio2
 
-      - name: build
-        run: ./scripts/bundle/build.sh
+      - name: build + archivio
+        run: ./scripts/bundle/build.sh --zip
 
       - name: smoke test del bundle
         run: |
@@ -72,13 +72,10 @@ jobs:
           curl -fsS http://127.0.0.1:8899/health | grep -q '"ok":true'
           curl -fsS http://127.0.0.1:8899/ | grep -q 'id="audioDevice"'
 
-      - name: pacchetto
-        run: tar -cJf voce-linux-x86_64.tar.xz -C dist voce
-
       - uses: actions/upload-artifact@v4
         with:
           name: voce-linux-x86_64
-          path: voce-linux-x86_64.tar.xz
+          path: dist/voce-linux-x86_64.tar.xz
           retention-days: 14
 
   bundle-windows:
@@ -97,8 +94,8 @@ jobs:
         with:
           enable-cache: true
 
-      - name: build
-        run: python scripts/bundle/build.py
+      - name: build + archivio
+        run: python scripts/bundle/build.py --zip
 
       - name: smoke test del bundle
         shell: pwsh
@@ -118,10 +115,6 @@ jobs:
           $html = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8899/).Content
           if ($html -notmatch 'audioDevice') { throw "GUI senza selettore audio" }
           & taskkill /F /T /PID $proc.Id | Out-Null
-
-      - name: zip portabile
-        shell: pwsh
-        run: Compress-Archive -Path "dist\voce" -DestinationPath "dist\voce-windows-x86_64.zip" -Force
 
       - name: installer Inno Setup
         continue-on-error: true

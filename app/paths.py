@@ -29,6 +29,30 @@ def bundle_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def app_dir() -> Path:
+    """Cartella dell'eseguibile (nei bundle) o del progetto (in sviluppo)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return bundle_root()
+
+
+PORTABLE_MARKER = "portable"
+PORTABLE_DATA = "dati"
+
+
+def portable_data_dir() -> Path | None:
+    """Cartella dati accanto all'eseguibile, se il bundle è in modalità portable.
+
+    Basta un file vuoto chiamato ``portable`` accanto a ``voce.exe``/``vocew.exe``
+    (o ``VOCE_PORTABLE=1``): instradamento e log finiscono in ``dati/`` e la
+    cartella si può spostare su una chiavetta senza perdere la configurazione.
+    """
+    base = app_dir()
+    if (base / PORTABLE_MARKER).exists() or os.environ.get("VOCE_PORTABLE") == "1":
+        return base / PORTABLE_DATA
+    return None
+
+
 def static_dir() -> Path:
     """File della GUI (sola lettura)."""
     return bundle_root() / "app" / "static"
@@ -40,17 +64,23 @@ def whisper_model_dir(name: str) -> Path:
 
 
 def user_data_dir() -> Path:
-    """Cartella scrivibile per l'utente (creata se manca)."""
+    """Cartella scrivibile per l'utente (creata se manca).
+
+    Ordine: ``VOCE_DATA`` > modalità portable (accanto all'eseguibile) >
+    cartella standard del sistema (``platformdirs``).
+    """
     override = os.environ.get("VOCE_DATA")
     if override:
         path = Path(override).expanduser()
     else:
-        try:
-            from platformdirs import user_data_dir as _platform_user_data_dir
+        path = portable_data_dir()
+        if path is None:
+            try:
+                from platformdirs import user_data_dir as _platform_user_data_dir
 
-            path = Path(_platform_user_data_dir(APP_NAME, appauthor=False))
-        except Exception:  # platformdirs assente: ripiego portabile
-            path = Path.home() / ".local" / "share" / APP_NAME
+                path = Path(_platform_user_data_dir(APP_NAME, appauthor=False))
+            except Exception:  # platformdirs assente: ripiego portabile
+                path = Path.home() / ".local" / "share" / APP_NAME
     path.mkdir(parents=True, exist_ok=True)
     return path
 

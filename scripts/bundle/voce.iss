@@ -29,8 +29,11 @@ UninstallDisplayName=Voce Immersiva
 Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
 
 [Files]
-; tutto il bundle onedir: python, DLL, lessici, modelli
-Source: "..\..\dist\voce\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+; tutto il bundle onedir: python, DLL, lessici, modelli.
+; Esclude i file del portable: l'installazione usa %LOCALAPPDATA% per i dati.
+Source: "..\..\dist\voce\*"; DestDir: "{app}"; \
+  Excludes: "portable,Avvia voce.bat,LEGGIMI.txt"; \
+  Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
 ; vocew.exe = build windowed, niente finestra console: doppio clic -> browser

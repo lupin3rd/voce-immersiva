@@ -433,23 +433,34 @@ contato. Su Linux la porta può essere un dispositivo reale o una porta virtuale
 
 ---
 
-## Distribuzione (bundle Linux)
+## Distribuzione (Linux e Windows portable)
 
-Esiste un bundle **onedir** autoconsistente che non richiede Python né torch
-all'utente finale:
+Esiste un pacchetto **onedir** autoconsistente che non richiede Python né torch
+all'utente finale. La forma consigliata è **portable**: niente admin, niente
+UAC, si copia su una chiavetta e si aggiorna sostituendo la cartella.
 
 ```bash
-./scripts/bundle/build.sh          # ~2 min la prima volta -> dist/voce/voce
-dist/voce/voce --demo             # nessun Python di sistema
+# Linux
+./scripts/bundle/build.sh --zip   # -> dist/voce-linux-x86_64.tar.xz (~250 MB)
+```
+
+```powershell
+# Windows (il build deve girare su Windows)
+python scripts\bundle\build.py --zip   # -> dist\voce-windows-x86_64.zip
+# poi: scompatta, doppio clic su "Avvia voce.bat"
 ```
 
 Dentro ci sono Python, dipendenze native, lessici, modello spaCy e modello
-whisper `tiny`: il primo avvio è offline. Peso: **~745 MB** (senza torch, che
-qui è uno stub di 8 KB).
+whisper `tiny`: il primo avvio è offline. Peso non compresso **~745 MB**
+(senza torch, che qui è uno stub di 8 KB).
 
-Dettagli, trappole (PyAudio/PortAudio, `freeze_support`) e verifica offline:
-[`scripts/bundle/README.md`](scripts/bundle/README.md). Il passo Windows
-(PyInstaller + Inno Setup) riusa lo stesso spec.
+Su Windows il pacchetto portable porta i dati in `dati\` accanto all'exe
+(instradamento e log), non in `%LOCALAPPDATA%`: la cartella è trasferibile.
+L'installer Inno Setup resta disponibile come extra opzionale.
+
+Dettagli, trappole (PyAudio/PortAudio, `freeze_support`, doppio eseguibile
+`voce`/`vocew`) e verifica offline:
+[`scripts/bundle/README.md`](scripts/bundle/README.md).
 
 ---
 
