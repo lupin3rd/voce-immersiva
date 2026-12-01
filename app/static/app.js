@@ -821,7 +821,7 @@ async function refreshPorts() {
 async function loadAudio() {
   el.audioStatus.textContent = "leggo i dispositivi…";
   try {
-    const res = await fetch("/api/audio");
+    const res = await fetch("/api/audio", { cache: "no-store" });
     const data = await res.json();
     const select = el.audioDevice;
     select.replaceChildren();
@@ -864,6 +864,7 @@ async function switchAudio(index) {
   try {
     const res = await fetch("/api/audio", {
       method: "POST",
+      cache: "no-store",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ index }),
     });

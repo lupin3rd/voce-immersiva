@@ -16,7 +16,7 @@ from collections import deque
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .audio_devices import describe, list_input_devices
@@ -28,6 +28,14 @@ from .pipeline import Config, Pipeline, run_demo
 log = logging.getLogger("voce.server")
 STATIC = Path(__file__).resolve().parent / "static"
 HISTORY_MAX = 200
+
+
+def _assets_version() -> int:
+    """Impronta (mtime massimo) dei file statici, per invalidare la cache."""
+    try:
+        return int(max(path.stat().st_mtime * 1000 for path in STATIC.iterdir()))
+    except (OSError, ValueError):
+        return 0
 
 
 class Hub:
@@ -199,8 +207,18 @@ def create_app(
             hub.clients.discard(ws)
 
     @app.get("/")
-    async def index() -> FileResponse:
-        return FileResponse(STATIC / "index.html")
+    async def index() -> HTMLResponse:
+        """Serve la GUI con gli asset versionati.
+
+        Il browser, senza `Cache-Control`, riusa `index.html`/`app.js` in cache
+        e sembra che una funzione nuova non esista. Qui l'HTML viene sempre
+        rivalidato e i nomi degli asset cambiano quando cambiano i file.
+        """
+        html = (STATIC / "index.html").read_text("utf-8")
+        version = _assets_version()
+        for asset in ("app.js", "style.css"):
+            html = html.replace(f"/static/{asset}", f"/static/{asset}?v={version}")
+        return HTMLResponse(html, headers={"Cache-Control": "no-cache, must-revalidate"})
 
     @app.get("/health")
     async def health() -> JSONResponse:

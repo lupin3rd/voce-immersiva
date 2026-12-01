@@ -45,6 +45,18 @@ def test_health_reports_input_device(demo_client: TestClient) -> None:
     assert body["state"] == "demo"
 
 
+def test_index_serves_audio_ui_with_versioned_assets(demo_client: TestClient) -> None:
+    """Regression: la GUI deve sempre mostrare l'ultimo HTML, non quello in cache."""
+    res = demo_client.get("/")
+    assert res.status_code == 200
+    assert "no-cache" in res.headers["cache-control"]
+    assert 'id="audioDevice"' in res.text
+    assert 'id="audioRefresh"' in res.text
+    # gli asset cambiano URL quando cambiano i file: niente app.js vecchio
+    assert "app.js?v=" in res.text
+    assert "style.css?v=" in res.text
+
+
 def test_audio_rejects_non_numeric_index(demo_client: TestClient, monkeypatch) -> None:
     """In modalità live un indice non numerico è 400, non un crash."""
     monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
