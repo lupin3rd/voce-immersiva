@@ -61,6 +61,12 @@ const el = {
   audioDevice: $("audioDevice"),
   audioStatus: $("audioStatus"),
   audioRefresh: $("audioRefresh"),
+  levelFill: $("levelFill"),
+  levelPeak: $("levelPeak"),
+  levelDb: $("levelDb"),
+  levelInfo: $("levelInfo"),
+  trimSlider: $("trimSlider"),
+  trimValue: $("trimValue"),
   sendPartials: $("sendPartials"),
 };
 
@@ -543,7 +549,12 @@ function toggleDrawer(open) {
   el.routeOpen.classList.toggle("on", open);
   if (open && !route.loaded) loadRouting();
   if (open && route.loaded) refreshPorts();
-  if (open) loadAudio();
+  if (open) {
+    loadAudio();
+    startLevelPolling();
+  } else {
+    stopLevelPolling();
+  }
 }
 
 // ------------------------------------------------------------------ reti
@@ -833,12 +844,14 @@ async function loadAudio() {
 
     for (const device of data.devices || []) {
       const option = document.createElement("option");
-      option.value = String(device.index);
+      option.value = device.key;
       option.textContent = device.label || `${device.name} · ${device.host_api_name}`;
       select.append(option);
     }
-    select.value =
-      data.current === null || data.current === undefined ? "" : String(data.current);
+    select.value = data.current || "";
+    const trim = Number(data.trim_db ?? 0);
+    el.trimSlider.value = String(trim);
+    el.trimValue.textContent = `${trim} dB`;
 
     if (data.error) {
       el.audioStatus.textContent = `driver audio non disponibile: ${data.error}`;
@@ -853,12 +866,13 @@ async function loadAudio() {
       el.audioStatus.textContent = `${data.devices.length} ingressi · il cambio riapre il microfono senza ricaricare il modello`;
       select.disabled = false;
     }
+    el.trimSlider.disabled = select.disabled;
   } catch (err) {
     el.audioStatus.textContent = `errore nel leggere i dispositivi: ${err}`;
   }
 }
 
-async function switchAudio(index) {
+async function switchAudio(key) {
   el.audioDevice.disabled = true;
   el.audioStatus.textContent = "riapro il microfono…";
   try {
@@ -866,15 +880,12 @@ async function switchAudio(index) {
       method: "POST",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ index }),
+      body: JSON.stringify({ key }),
     });
     const data = await res.json();
     if (data.ok) {
-      el.audioStatus.textContent = data.warning
-        ? `⚠ ${data.warning}`
-        : index === null
-          ? "ingresso predefinito attivo"
-          : `ingresso ${index} attivo`;
+      const label = el.audioDevice.selectedOptions[0]?.textContent || key || "predefinito";
+      el.audioStatus.textContent = data.warning ? `⚠ ${data.warning}` : `ingresso: ${label}`;
     } else {
       el.audioStatus.textContent = `cambio rifiutato: ${data.error || "errore"}`;
       await loadAudio(); // riallinea la select al valore reale
@@ -903,6 +914,63 @@ function routeValues(signals, force = false) {
   }
 }
 
+// ------------------------------------------------------- livello / trim
+let levelTimer = null;
+let trimTimer = null;
+
+function renderLevel(status) {
+  const dbfs = Number(status.dbfs ?? -60);
+  const peak = Number(status.peak_dbfs ?? -60);
+  const pct = (v) => Math.max(0, Math.min(100, ((v + 60) / 60) * 100));
+  el.levelFill.style.width = `${pct(dbfs)}%`;
+  el.levelFill.dataset.clip = dbfs > -3 ? "hot" : dbfs > -12 ? "warm" : "ok";
+  el.levelPeak.style.left = `${pct(peak)}%`;
+  el.levelDb.textContent = `${dbfs.toFixed(0)} dBFS`;
+  if (status.state === "error") {
+    el.levelInfo.textContent = "errore";
+    el.audioStatus.textContent = `cattura: ${status.error || "errore"}`;
+  } else {
+    el.levelInfo.textContent =
+      `${status.rate || "—"} Hz · ${status.channels || "—"}ch · ${status.state}`;
+  }
+}
+
+async function pollLevel() {
+  try {
+    const res = await fetch("/api/audio/level", { cache: "no-store" });
+    renderLevel(await res.json());
+  } catch {
+    /* il meter non deve rompere il pannello */
+  }
+}
+
+function startLevelPolling() {
+  if (levelTimer) return;
+  pollLevel();
+  levelTimer = setInterval(pollLevel, 150);
+}
+
+function stopLevelPolling() {
+  clearInterval(levelTimer);
+  levelTimer = null;
+}
+
+async function saveTrim() {
+  const db = Number(el.trimSlider.value);
+  try {
+    const res = await fetch("/api/audio/trim", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ db }),
+    });
+    const data = await res.json();
+    if (!data.ok) el.audioStatus.textContent = `trim non salvato: ${data.error || "errore"}`;
+  } catch (err) {
+    el.audioStatus.textContent = `trim non salvato: ${err}`;
+  }
+}
+
 // --------------------------------------------------- controlli globali
 el.routeOpen.addEventListener("click", () => toggleDrawer(!route.open));
 el.routeClose.addEventListener("click", () => toggleDrawer(false));
@@ -910,8 +978,12 @@ el.routeScrim.addEventListener("click", () => toggleDrawer(false));
 
 el.audioRefresh.addEventListener("click", () => loadAudio());
 el.audioDevice.addEventListener("change", () => {
-  const raw = el.audioDevice.value;
-  switchAudio(raw === "" ? null : Number(raw));
+  switchAudio(el.audioDevice.value || null);
+});
+el.trimSlider.addEventListener("input", () => {
+  el.trimValue.textContent = `${el.trimSlider.value} dB`;
+  clearTimeout(trimTimer);
+  trimTimer = setTimeout(saveTrim, 200);
 });
 
 el.oscHost.addEventListener("input", () => {

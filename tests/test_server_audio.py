@@ -66,6 +66,36 @@ def test_audio_rejects_non_numeric_index(demo_client: TestClient, monkeypatch) -
         assert res.status_code == 400
 
 
+class _FakeCapture:
+    def __init__(self) -> None:
+        self.trim_db = 0.0
+        self.state = "running"
+        self.error = None
+
+    def set_trim_db(self, db: float) -> float:
+        self.trim_db = db
+        return db
+
+    def start(self, device, timeout: float = 4.0) -> bool:
+        return True
+
+    def stop(self, timeout: float = 2.0) -> None:
+        pass
+
+    def status(self) -> dict:
+        return {
+            "state": self.state,
+            "error": self.error,
+            "level": 0.0,
+            "peak": 0.0,
+            "dbfs": -60.0,
+            "peak_dbfs": -60.0,
+            "rate": 16000,
+            "channels": 1,
+            "trim_db": self.trim_db,
+        }
+
+
 class _FakePipeline:
     """Sostituisce Pipeline per non aprire il microfono durante i test HTTP."""
 
@@ -74,6 +104,7 @@ class _FakePipeline:
         self.ready = True
         self.state = "listening"
         self.restarts: list[int | None] = []
+        self.capture = _FakeCapture()
 
     def start(self) -> None:
         pass
@@ -81,8 +112,9 @@ class _FakePipeline:
     def stop(self, timeout: float = 8.0) -> None:
         pass
 
-    def restart_input(self, device: int | None, timeout: float = 8.0) -> None:
+    def restart_input(self, device: int | None, timeout: float = 8.0) -> bool:
         self.restarts.append(device)
+        return True
 
 
 _DEVICES = [
@@ -97,16 +129,26 @@ def _fake_devices(monkeypatch) -> None:
 
     monkeypatch.setattr(
         "app.server.list_input_devices",
-        lambda: [InputDevice(i, n, c, sr, 0, host, i == 0) for i, n, c, sr, host in _DEVICES],
+        lambda: [
+            InputDevice(i, n, c, sr, 0, host, i == 0, key=f"{host}|{n}")
+            for i, n, c, sr, host in _DEVICES
+        ],
     )
 
 
 class _FakeProbe:
     """Sostituisce il preflight reale (che aprirebbe davvero il dispositivo)."""
 
-    def __init__(self, ok: bool = True, mono_ok: bool = True, error: str | None = None) -> None:
+    def __init__(
+        self,
+        ok: bool = True,
+        mono_ok: bool = True,
+        has_signal: bool = True,
+        error: str | None = None,
+    ) -> None:
         self.ok = ok
         self.mono_ok = mono_ok
+        self.has_signal = has_signal
         self.attempts = [type("Attempt", (), {"error": error})()]
 
     def as_dict(self) -> dict:
@@ -114,6 +156,7 @@ class _FakeProbe:
             "index": 3,
             "ok": self.ok,
             "mono_ok": self.mono_ok,
+            "has_signal": self.has_signal,
             "best": None,
             "attempts": [],
         }
@@ -133,13 +176,14 @@ def test_audio_switch_restarts_pipeline(monkeypatch) -> None:
         res = client.post("/api/audio", json={"index": 3})
         assert res.status_code == 200
         body = res.json()
-        assert body["ok"] is True and body["current"] == 3
+        key = "ALSA|Scarlett 2i2 USB"
+        assert body["ok"] is True and body["current"] == key
         assert "probe" in body
-        assert app.state.pipeline.restarts == [3]
+        assert app.state.pipeline.restarts == [key]
 
         # null torna al predefinito di sistema
         assert client.post("/api/audio", json={"index": None}).status_code == 200
-        assert app.state.pipeline.restarts == [3, None]
+        assert app.state.pipeline.restarts == [key, None]
 
 
 def test_audio_switch_refused_when_device_cannot_open(monkeypatch) -> None:
@@ -155,15 +199,15 @@ def test_audio_switch_refused_when_device_cannot_open(monkeypatch) -> None:
         assert app.state.pipeline.restarts == []
 
 
-def test_audio_switch_warns_when_only_stereo(monkeypatch) -> None:
+def test_audio_switch_warns_when_no_signal(monkeypatch) -> None:
     _fake_devices(monkeypatch)
-    _fake_probe(monkeypatch, ok=True, mono_ok=False)
+    _fake_probe(monkeypatch, ok=True, has_signal=False)
     monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
     app = create_app(Config(), demo=False, outbound=False)
     with TestClient(app) as client:
         res = client.post("/api/audio", json={"index": 3})
         assert res.status_code == 200
-        assert "2 canali" in res.json()["warning"]
+        assert "nessun segnale" in res.json()["warning"]
 
 
 def test_audio_switch_rejects_unknown_device(monkeypatch) -> None:
@@ -186,3 +230,67 @@ def test_audio_listing_marks_label(monkeypatch) -> None:
         assert [d["index"] for d in body["devices"]] == [0, 3]
         assert "Scarlett" in body["devices"][1]["label"]
         assert body["current"] is None
+
+
+def test_audio_level_endpoint(monkeypatch) -> None:
+    _fake_devices(monkeypatch)
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        body = client.get("/api/audio/level").json()
+        assert body["state"] == "running"
+        assert body["dbfs"] == -60.0
+        assert body["trim_db"] == 0.0
+
+
+def test_trim_endpoint_persists(monkeypatch, tmp_path) -> None:
+    _fake_devices(monkeypatch)
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    monkeypatch.setenv("VOCE_DATA", str(tmp_path))
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        res = client.post("/api/audio/trim", json={"db": -6})
+        assert res.status_code == 200
+        assert res.json() == {"ok": True, "trim_db": -6.0}
+        assert app.state.pipeline.capture.trim_db == -6.0
+        assert (tmp_path / "settings.json").exists()
+
+
+def test_trim_endpoint_clamps(monkeypatch, tmp_path) -> None:
+    _fake_devices(monkeypatch)
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    monkeypatch.setenv("VOCE_DATA", str(tmp_path))
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        assert client.post("/api/audio/trim", json={"db": 100}).json()["trim_db"] == 24.0
+        assert client.post("/api/audio/trim", json={"db": -100}).json()["trim_db"] == -24.0
+
+
+def test_trim_endpoint_rejects_invalid(monkeypatch) -> None:
+    _fake_devices(monkeypatch)
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        assert client.post("/api/audio/trim", json={"db": "x"}).status_code == 400
+
+
+def test_hw_device_refused_under_pipewire(monkeypatch) -> None:
+    from app.audio_devices import InputDevice
+
+    monkeypatch.setattr(
+        "app.server.list_input_devices",
+        lambda: [
+            InputDevice(0, "FastTrack (hw:2,1)", 2, 44100, 0, "ALSA", False,
+                        key="ALSA|FastTrack (hw:2,1)"),
+            InputDevice(1, "default", 32, 44100, 0, "ALSA", True, key="ALSA|default"),
+        ],
+    )
+    monkeypatch.setattr("app.server.pipewire_active", lambda: True)
+    _fake_probe(monkeypatch)
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        res = client.post("/api/audio", json={"index": 0})
+        assert res.status_code == 409
+        assert "accesso diretto ALSA" in res.json()["error"]
+        assert app.state.pipeline.restarts == []

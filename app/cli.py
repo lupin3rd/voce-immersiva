@@ -121,6 +121,28 @@ def main(argv: list[str] | None = None) -> int:
 
     from .pipeline import Config
     from .server import create_app
+    from .settings import load as load_settings
+
+    saved = load_settings()
+    input_device = saved.get("input_device")
+    if args.mic is not None:
+        # l'indice vale solo per la singola enumerazione: si salva la key stabile
+        try:
+            from .audio_devices import list_input_devices
+
+            found = next((d for d in list_input_devices() if d.index == args.mic), None)
+            if found is not None:
+                input_device = found.key
+            else:
+                print(f"attenzione: nessun dispositivo con indice {args.mic}; uso il predefinito")
+                input_device = None
+        except Exception as exc:  # driver assente: si parte col predefinito
+            print(f"attenzione: impossibile elencare i dispositivi ({exc}); uso il predefinito")
+            input_device = None
+    try:
+        trim_db = float(saved.get("trim_db", 0.0))
+    except (TypeError, ValueError):
+        trim_db = 0.0
 
     compute_type = args.compute_type or ("float16" if args.device == "cuda" else "int8")
     config = Config(
@@ -133,7 +155,8 @@ def main(argv: list[str] | None = None) -> int:
         realtime_beam_size=args.realtime_beam_size,
         vad_sensitivity=args.vad_sensitivity,
         post_speech_silence=args.silence,
-        input_device=args.mic,
+        input_device=input_device,
+        trim_db=trim_db,
         realtime=not args.no_realtime,
         gate=_build_gate(args),
     )

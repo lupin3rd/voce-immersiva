@@ -19,12 +19,14 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .audio_devices import describe, list_input_devices, probe_input_device_safe
+from .audio_capture import TRIM_MAX_DB, TRIM_MIN_DB
+from .audio_devices import list_input_devices, pipewire_active, probe_input_device_safe
 from .lexicons import Analyzer, Lexicon
 from .outbound import Router, extract
 from .outbound import default_path as default_routing_path
 from .paths import static_dir
 from .pipeline import Config, Pipeline, run_demo
+from .settings import update as update_settings
 
 log = logging.getLogger("voce.server")
 STATIC = static_dir()
@@ -91,9 +93,13 @@ def create_app(
     pipeline: Pipeline | None = None
     router: Router | None = Router(routing_path or default_routing_path()) if outbound else None
 
-    def current_input() -> int | None:
+    def current_input() -> str | None:
         """Indice del dispositivo in uso (config viva se il pipeline esiste)."""
         return pipeline.config.input_device if pipeline is not None else config.input_device
+
+    def current_trim() -> float:
+        capture = pipeline.capture if pipeline is not None else None
+        return capture.trim_db if capture is not None else config.trim_db
 
     def collect_devices() -> tuple[list, str | None]:
         try:
@@ -188,6 +194,7 @@ def create_app(
                         "device": config.device,
                         "compute_type": config.compute_type,
                         "input_device": current_input(),
+                        "trim_db": current_trim(),
                     },
                     "lexicons": lexicons.stats,
                     "analyzer": analyzer.model_name,
@@ -231,6 +238,7 @@ def create_app(
                 "ready": pipeline.ready if pipeline is not None else True,
                 "state": pipeline.state if pipeline is not None else "demo",
                 "input_device": current_input(),
+                "trim_db": current_trim(),
                 "lexicons": lexicons.stats,
             }
         )
@@ -267,6 +275,7 @@ def create_app(
                 "ok": True,
                 "mode": app.state.mode,
                 "current": current_input(),
+                "trim_db": current_trim(),
                 "devices": [{**d.as_dict(), "label": d.label()} for d in devices],
                 "error": error,
             }
@@ -274,65 +283,141 @@ def create_app(
 
     @app.post("/api/audio")
     async def set_audio(payload: dict) -> JSONResponse:
-        """Cambia microfono a caldo. Un `null` torna al dispositivo predefinito."""
+        """Cambia microfono a caldo.
+
+        Accetta ``{"key": "ALSA|nome"}`` (identificatore stabile) oppure, per
+        compatibilità, ``{"index": N}``. ``{"key": null}`` torna al predefinito.
+        L'indice da solo non è affidabile: cambia tra un'enumerazione e l'altra.
+        """
         if pipeline is None:
             return JSONResponse(
                 {"ok": False, "error": "modalità demo: nessun ingresso audio da cambiare"}, 409
             )
 
-        raw = payload.get("index")
-        if raw in (None, "", "default"):
-            index: int | None = None
-        else:
-            try:
-                index = int(raw)
-            except (TypeError, ValueError):
-                return JSONResponse({"ok": False, "error": f"indice non valido: {raw!r}"}, 400)
+        key = payload.get("key")
+        if key in (None, "", "default"):
+            key = None
 
         devices, error = await asyncio.to_thread(collect_devices)
-        if index is not None and describe(index, devices) is None:
-            detail = f" ({error})" if error else ""
+        chosen = None
+        raw_index = payload.get("index")
+        if key is None and raw_index not in (None, "", "default"):
+            try:
+                wanted = int(raw_index)
+            except (TypeError, ValueError):
+                return JSONResponse({"ok": False, "error": f"indice non valido: {raw_index!r}"}, 400)
+            chosen = next((d for d in devices if d.index == wanted), None)
+            if chosen is None:
+                detail = f" ({error})" if error else ""
+                return JSONResponse(
+                    {"ok": False, "error": f"dispositivo {wanted} non disponibile{detail}"}, 404
+                )
+            key = chosen.key
+        elif key is not None:
+            chosen = next((d for d in devices if d.key == key), None)
+            if chosen is None:
+                detail = f" ({error})" if error else ""
+                return JSONResponse(
+                    {"ok": False, "error": f"dispositivo non disponibile: {key}{detail}"}, 404
+                )
+
+        # Sotto PipeWire una voce "hw:" può aprirsi ma restare muta (il mixer
+        # tiene l'hardware) e bloccare poi "pulse"/"default". Non la accettiamo.
+        if chosen is not None and "hw:" in chosen.name and pipewire_active():
             return JSONResponse(
-                {"ok": False, "error": f"dispositivo {index} non disponibile{detail}"}, 404
+                {
+                    "ok": False,
+                    "error": (
+                        f"'{chosen.name}' è in accesso diretto ALSA: sotto PipeWire "
+                        "può aprirsi muto o bloccare il mixer. Scegli 'default' o 'pulse'."
+                    ),
+                },
+                409,
             )
 
-        # Preflight: il worker di RealtimeSTT, se l'apertura fallisce, ripiega in
-        # silenzio sul dispositivo predefinito. Apriamo prima noi il dispositivo
-        # (in un processo con timeout) e rifiutiamo il cambio se non risponde.
+        # Preflight: apriamo prima noi il dispositivo (con timeout) e rifiutiamo
+        # il cambio se non risponde, invece di ripiegare in silenzio.
         probe = None
         warning = None
-        if index is not None and index != current_input():
-            probe = await asyncio.to_thread(probe_input_device_safe, index, 6.0)
+        if key is not None and key != current_input():
+            probe = await asyncio.to_thread(probe_input_device_safe, key, 6.0)
             if not probe.ok:
                 reason = probe.attempts[0].error if probe.attempts else "apertura fallita"
                 return JSONResponse(
                     {
                         "ok": False,
                         "error": (
-                            f"dispositivo {index} non apribile ({reason}). "
-                            "Se è una voce 'hw:', sotto PipeWire scegli 'default' o 'pulse'."
+                            f"dispositivo non apribile ({reason}). "
+                            "Sotto PipeWire scegli 'default' o 'pulse'."
                         ),
                         "probe": probe.as_dict(),
                     },
                     409,
                 )
-            if not probe.mono_ok:
+            if not probe.has_signal:
                 warning = (
-                    "questo dispositivo si apre solo a 2 canali: RealtimeSTT apre in mono "
-                    "e potrebbe ripiegare sul predefinito. Sotto PipeWire usa 'default' o 'pulse'."
+                    "nessun segnale misurato: controlla il gain della scheda e che il "
+                    "microfono sia sull'ingresso giusto (A o B)."
                 )
 
         try:
-            await asyncio.to_thread(pipeline.restart_input, index)
+            started = await asyncio.to_thread(pipeline.restart_input, key)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
 
-        response = {"ok": True, "current": index, "state": pipeline.state}
+        capture = pipeline.capture.status() if pipeline.capture is not None else None
+        if capture is not None and capture["state"] == "error":
+            return JSONResponse(
+                {"ok": False, "error": f"cattura: {capture['error']}", "capture": capture}, 500
+            )
+        update_settings(input_device=key)
+
+        response = {"ok": True, "current": key, "state": pipeline.state}
+        if capture is not None:
+            response["capture"] = capture
+        if not started:
+            response["note"] = "configurazione salvata: la cattura partirà a fine caricamento"
         if warning:
             response["warning"] = warning
         if probe is not None:
             response["probe"] = probe.as_dict()
         return JSONResponse(response)
+
+    @app.get("/api/audio/level")
+    async def audio_level() -> JSONResponse:
+        """Livello RMS/picco della cattura, per il meter della GUI."""
+        capture = pipeline.capture if pipeline is not None else None
+        if capture is None:
+            return JSONResponse(
+                {
+                    "state": "idle",
+                    "error": None,
+                    "level": 0.0,
+                    "peak": 0.0,
+                    "dbfs": -60.0,
+                    "peak_dbfs": -60.0,
+                    "rate": 0,
+                    "channels": 0,
+                    "trim_db": current_trim(),
+                }
+            )
+        return JSONResponse(capture.status())
+
+    @app.post("/api/audio/trim")
+    async def set_trim(payload: dict) -> JSONResponse:
+        """Guadagno d'ingresso in dB, applicato prima di VAD e ASR."""
+        capture = pipeline.capture if pipeline is not None else None
+        if capture is None:
+            return JSONResponse({"ok": False, "error": "cattura non attiva"}, 409)
+        try:
+            db = float(payload.get("db"))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": f"valore non valido: {payload.get('db')!r}"}, 400)
+        db = max(TRIM_MIN_DB, min(TRIM_MAX_DB, db))
+        value = capture.set_trim_db(db)
+        pipeline.config.trim_db = value
+        update_settings(trim_db=value)
+        return JSONResponse({"ok": True, "trim_db": value})
 
     @app.post("/api/reset")
     async def reset() -> JSONResponse:

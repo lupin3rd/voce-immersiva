@@ -159,6 +159,13 @@ dispositivo ora fa un **preflight con timeout**: se il device non si apre,
 > Diagnostica: `.venv/bin/python scripts/probe_audio.py --all --timeout 4`
 > (mostra anche i livelli L/R: un canale muto significa mic sull'ingresso A o B).
 
+Nel pannello audio ci sono un **meter del livello** (RMS/picco in dBFS) e un
+**trim** da −24 a +24 dB applicato prima di VAD e ASR. Il trim è persistente
+(`settings.json` nella cartella utente). La cattura apre il dispositivo in
+**stereo** e fa il downmix: molte schede USB hanno il percorso mono a 16 kHz
+che si apre ma restituisce solo zeri. Il dispositivo è identificato da
+**host API + nome**, non dall'indice (che cambia tra un'enumerazione e l'altra).
+
 Per capire perché una frase è stata scartata, senza microfono:
 
 ```bash

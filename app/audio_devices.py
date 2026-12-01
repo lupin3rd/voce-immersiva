@@ -24,6 +24,7 @@ class InputDevice:
     default: bool
     recommended: bool = True
     note: str = ""
+    key: str = ""
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -36,6 +37,30 @@ class InputDevice:
         if self.note:
             tag = f"{tag} — {self.note}"
         return f"{tag} · {self.channels}ch {self.sample_rate} Hz"
+
+
+def device_key(name: str, host_api_name: str) -> str:
+    """Identificatore stabile: l'indice ALSA cambia, il nome no."""
+    return f"{host_api_name}|{name}"
+
+
+def _host_name(pa, info: dict) -> str:
+    try:
+        host = int(info.get("hostApi") or 0)
+        return str(pa.get_host_api_info_by_index(host).get("name") or "")
+    except Exception:
+        return ""
+
+
+def resolve_device(pa, key: str) -> int | None:
+    """Trova l'indice corrente di un dispositivo dato il suo ``key``."""
+    for index in range(pa.get_device_count()):
+        info = pa.get_device_info_by_index(index)
+        if int(info.get("maxInputChannels") or 0) < 1:
+            continue
+        if device_key(str(info.get("name") or ""), _host_name(pa, info)) == key:
+            return index
+    return None
 
 
 def pipewire_active() -> bool:
@@ -90,6 +115,7 @@ def list_input_devices(pyaudio_module=None) -> list[InputDevice]:
                     host_api=host_api,
                     host_api_name=host_name,
                     default=index == default_index,
+                    key=device_key(name, host_name),
                     recommended=not (raw_hw and pipewire),
                     note=(
                         "accesso diretto ALSA: sotto PipeWire può essere occupato"
@@ -143,11 +169,16 @@ class Probe:
     def mono_ok(self) -> bool:
         return any(a.ok and a.channels == 1 for a in self.attempts)
 
+    @property
+    def has_signal(self) -> bool:
+        return any(a.ok and (a.rms or 0.0) > 1e-6 for a in self.attempts)
+
     def as_dict(self) -> dict:
         return {
             "index": self.index,
             "ok": self.ok,
             "mono_ok": self.mono_ok,
+            "has_signal": self.has_signal,
             "best": self.best.as_dict() if self.best else None,
             "attempts": [a.as_dict() for a in self.attempts],
         }
@@ -177,7 +208,7 @@ def _rms_channels_int16(data: bytes, channels: int) -> list[float]:
     return [round(float(np.sqrt(np.mean(frames[:, c] ** 2))), 5) for c in range(channels)]
 
 
-def probe_input_device(index: int, pyaudio_module=None) -> Probe:
+def probe_input_device(target: int | str, pyaudio_module=None) -> Probe:
     """Prova ad aprire davvero il dispositivo, a varie frequenze e canali.
 
     Serve a scoprire **prima** di avviare il recognizer se la scheda USB accetta
@@ -191,6 +222,12 @@ def probe_input_device(index: int, pyaudio_module=None) -> Probe:
     pa = pyaudio_module.PyAudio()
     attempts: list[ProbeAttempt] = []
     try:
+        if isinstance(target, str):
+            index = resolve_device(pa, target)
+            if index is None:
+                return Probe(-1, False, [ProbeAttempt(0, 0, False, error=f"dispositivo non trovato: {target}")])
+        else:
+            index = target
         try:
             info = pa.get_device_info_by_index(index)
         except Exception as exc:
@@ -202,7 +239,7 @@ def probe_input_device(index: int, pyaudio_module=None) -> Probe:
         for rate in (16000, default_rate, 48000, 44100):
             if rate and rate not in rates:
                 rates.append(rate)
-        channels = [1] + ([2] if max_channels >= 2 else [])
+        channels = ([2] if max_channels >= 2 else []) + [1]
 
         for ch in channels:
             for rate in rates:
@@ -239,15 +276,15 @@ def probe_input_device(index: int, pyaudio_module=None) -> Probe:
         pa.terminate()
 
 
-def _probe_worker(index: int, queue) -> None:
+def _probe_worker(target: int | str, queue) -> None:
     """Target del processo di probe: isola un'apertura che può bloccarsi."""
     try:
-        queue.put(probe_input_device(index))
+        queue.put(probe_input_device(target))
     except Exception as exc:
-        queue.put(Probe(index, False, [ProbeAttempt(0, 0, False, error=f"{type(exc).__name__}: {exc}")]))
+        queue.put(Probe(-1, False, [ProbeAttempt(0, 0, False, error=f"{type(exc).__name__}: {exc}")]))
 
 
-def probe_input_device_safe(index: int, timeout: float = 6.0) -> Probe:
+def probe_input_device_safe(target: int | str, timeout: float = 6.0) -> Probe:
     """Come ``probe_input_device``, ma in un processo figlio uccidibile.
 
     Aprire una voce ALSA ``hw:`` occupata da PipeWire può bloccare dentro
@@ -258,7 +295,7 @@ def probe_input_device_safe(index: int, timeout: float = 6.0) -> Probe:
 
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    proc = ctx.Process(target=_probe_worker, args=(index, queue), daemon=True)
+    proc = ctx.Process(target=_probe_worker, args=(target, queue), daemon=True)
     proc.start()
     proc.join(timeout)
 
@@ -269,7 +306,7 @@ def probe_input_device_safe(index: int, timeout: float = 6.0) -> Probe:
             proc.kill()
             proc.join(1.0)
         return Probe(
-            index,
+            -1,
             False,
             [ProbeAttempt(0, 0, False, error=f"timeout dopo {timeout:.0f}s: dispositivo bloccato o occupato")],
         )
@@ -277,4 +314,4 @@ def probe_input_device_safe(index: int, timeout: float = 6.0) -> Probe:
     try:
         return queue.get_nowait()
     except Exception:
-        return Probe(index, False, [ProbeAttempt(0, 0, False, error="probe terminato senza risultato")])
+        return Probe(-1, False, [ProbeAttempt(0, 0, False, error="probe terminato senza risultato")])

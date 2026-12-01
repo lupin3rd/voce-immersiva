@@ -81,6 +81,22 @@
     </div>
     <label class="field wide"><span>microfono / scheda</span><select id="audioDevice"></select></label>
     <p class="drawer-sub" id="audioStatus">—</p>
+
+    <div class="level" aria-hidden="true">
+      <div class="level-track">
+        <div class="level-fill" id="levelFill" data-clip="ok"></div>
+        <div class="level-peak" id="levelPeak"></div>
+      </div>
+      <div class="level-meta">
+        <span id="levelDb">— dBFS</span>
+        <span id="levelInfo">—</span>
+      </div>
+    </div>
+
+    <label class="field wide trim">
+      <span>trim ingresso <b id="trimValue">0 dB</b></span>
+      <input type="range" id="trimSlider" min="-24" max="24" step="1" value="0" />
+    </label>
   </div>
 
   <div class="drawer-globals">

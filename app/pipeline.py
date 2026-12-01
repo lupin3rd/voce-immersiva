@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from .asr import GateConfig, WhisperExecutor, judge, unknown_ratio
+from .audio_capture import AudioCapture
 
 log = logging.getLogger("voce.pipeline")
 
@@ -31,7 +32,8 @@ class Config:
     post_speech_silence: float = 0.6
     min_recording: float = 0.3
     vad_sensitivity: float = 0.4
-    input_device: int | None = None
+    input_device: str | None = None
+    trim_db: float = 0.0
     initial_prompt: str | None = None
     realtime: bool = True
     gate: GateConfig = field(default_factory=GateConfig)
@@ -126,10 +128,12 @@ def _timings(meta: dict, final_ms: float | None) -> list[dict]:
 class Pipeline:
     """Ciclo di ascolto continuo con callback parziali e finali."""
 
-    def __init__(self, config: Config, emit, lexicon=None) -> None:
+    def __init__(self, config: Config, emit, lexicon=None, capture_factory=AudioCapture) -> None:
         self.config = config
         self.emit = emit
         self.lexicon = lexicon
+        self.capture = None
+        self._capture_factory = capture_factory
         self.stats = Stats()
         self.state = "starting"
         self.ready = False
@@ -171,6 +175,8 @@ class Pipeline:
         copre anche lo stop durante il caricamento del modello.
         """
         self._stop.set()
+        if self.capture is not None:
+            self.capture.stop()
         if self._recorder is not None:
             # RealtimeSTT registra come ERROR (con traceback) il fatto che il suo
             # motore faster-whisper non abbia un close(): e' un difetto noto della
@@ -188,30 +194,38 @@ class Pipeline:
                 log.warning("il thread di trascrizione non si e' chiuso entro %.0fs", timeout)
         self._thread = None
 
-    def restart_input(self, device: int | None, timeout: float = 8.0) -> None:
-        """Riapre il microfono su un altro dispositivo, senza ricaricare il modello.
+    def restart_input(self, device: str | None) -> bool:
+        """Cambia dispositivo riavviando solo la cattura, non il recognizer.
 
-        Serve una nuova `AudioToTextRecorder`, non un nuovo modello:
-        `_build_recorder` riusa l'executor già caldo. E' la differenza tra un
-        cambio istantaneo e 5-10 s di attesa.
+        Con ``use_microphone=False`` il modello e il VAD restano vivi: si ferma
+        e riparte solo il thread che legge il microfono e alimenta
+        ``feed_audio``. E' un cambio quasi istantaneo.
+
+        Ritorna True se la nuova cattura è partita davvero.
         """
-        self.stop(timeout=timeout)
         self.config.input_device = device
-        self.ready = False
         self._last_partial = ""
         self._last_final = ""
         self._t_start = 0.0
         self._t_stop = 0.0
         self._partial_seen = False
-        # stop() ha settato il vecchio evento: ne serve uno nuovo per ripartire.
-        # Ogni thread cattura il proprio evento, cosi' un riavvio non puo'
-        # risvegliare il ciclo precedente.
-        self._stop = threading.Event()
-        stop_event, generation = self._next_generation()
-        self._thread = threading.Thread(
-            target=self._run, args=(stop_event, generation), name="stt", daemon=True
-        )
-        self._thread.start()
+
+        capture = self.capture
+        if capture is None or self._recorder is None:
+            return False  # ancora in caricamento: la userà _run
+
+        try:
+            self._recorder.abort()
+        except Exception:
+            pass
+        started = capture.start(device)
+        if started:
+            self._set_state("listening")
+        else:
+            status = capture.status()
+            self._emit({"type": "error", "message": f"cattura: {status.get('error') or 'non avviata'}"})
+            self._set_state("error")
+        return started
 
     def _emit(self, event: dict) -> None:
         try:
@@ -257,7 +271,7 @@ class Pipeline:
             "silero_sensitivity": cfg.vad_sensitivity,
             "post_speech_silence_duration": cfg.post_speech_silence,
             "min_length_of_recording": cfg.min_recording,
-            "input_device_index": cfg.input_device,
+            "use_microphone": False,
             "level": logging.WARNING,
             "no_log_file": True,
             "spinner": False,
@@ -282,8 +296,18 @@ class Pipeline:
             if stop_event.is_set() or generation != self._generation:
                 return  # stop (o riavvio) richiesto durante il caricamento
             self._recorder = recorder
+            self.capture = self._capture_factory(recorder.feed_audio)
+            self.capture.set_trim_db(self.config.trim_db)
+            started = self.capture.start(self.config.input_device)
             self.ready = True
-            self._set_state("listening")
+            if started:
+                self._set_state("listening")
+            else:
+                status = self.capture.status()
+                self._emit(
+                    {"type": "error", "message": f"cattura: {status.get('error') or 'non avviata'}"}
+                )
+                self._set_state("error")
             while not stop_event.is_set():
                 recorder.text(self._on_final)
         except Exception as exc:  # pragma: no cover - dipende dall'hardware
@@ -292,6 +316,9 @@ class Pipeline:
                 self._emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
                 self._set_state("error")
         finally:
+            if self.capture is not None:
+                self.capture.stop()
+                self.capture = None
             # il recorder appartiene a questo thread: chiuderlo qui copre anche
             # lo stop durante il caricamento, quando `_recorder` non era ancora
             # assegnato e stop() non poteva sbloccarlo

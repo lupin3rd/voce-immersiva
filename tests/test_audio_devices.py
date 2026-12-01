@@ -187,3 +187,18 @@ def test_probe_reports_unusable_device() -> None:
     assert result.ok is False
     assert result.best is None
     assert result.attempts and all(not a.ok for a in result.attempts)
+
+
+# ------------------------------------------------------- chiave stabile
+def test_devices_expose_stable_key() -> None:
+    devices = list_input_devices(FakePyAudio(DEVICES, default_index=1))
+    assert devices[1].key == "PulseAudio|Scarlett 2i2 USB"
+
+
+def test_resolve_device_by_key() -> None:
+    from app.audio_devices import device_key, resolve_device
+
+    pa = FakePyAudio(DEVICES, default_index=1).PyAudio()
+    assert resolve_device(pa, device_key("Scarlett 2i2 USB", "PulseAudio")) == 2
+    assert resolve_device(pa, device_key("Microfono interno", "ALSA")) == 1
+    assert resolve_device(pa, "ALSA|inesistente") is None
