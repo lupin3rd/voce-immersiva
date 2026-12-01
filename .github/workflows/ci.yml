@@ -80,3 +80,64 @@ jobs:
           name: voce-linux-x86_64
           path: voce-linux-x86_64.tar.xz
           retention-days: 14
+
+  bundle-windows:
+    name: bundle Windows (torch-free)
+    # Come Linux: build pesante, solo su push verso i rami principali, tag o a mano.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: build
+        run: python scripts/bundle/build.py
+
+      - name: smoke test del bundle
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath "dist\voce\vocew.exe" `
+            -ArgumentList "--demo","--no-console","--no-browser","--port","8899" `
+            -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 40; $i++) {
+            try {
+              $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 http://127.0.0.1:8899/health
+              if ($r.Content -match '"ok":true') { $ok = $true; break }
+            } catch { }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $ok) { throw "il bundle non risponde su /health" }
+          $html = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8899/).Content
+          if ($html -notmatch 'audioDevice') { throw "GUI senza selettore audio" }
+          & taskkill /F /T /PID $proc.Id | Out-Null
+
+      - name: zip portabile
+        shell: pwsh
+        run: Compress-Archive -Path "dist\voce" -DestinationPath "dist\voce-windows-x86_64.zip" -Force
+
+      - name: installer Inno Setup
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = Get-ChildItem "C:\Program Files (x86)" -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if ($iscc) { & $iscc.FullName "scripts\bundle\voce.iss" }
+          else { Write-Warning "ISCC non trovato: salto l'installer" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voce-windows-x86_64
+          path: |
+            dist/voce-windows-x86_64.zip
+            dist/voce-immersiva-setup.exe
+          if-no-files-found: warn
+          retention-days: 14

@@ -28,8 +28,36 @@ Su Debian/Ubuntu senza root, gli header PortAudio vengono estratti da
 
 ## Windows
 
-Il percorso è lo stesso a meno di PortAudio (le wheel di PyAudio per Windows
-esistono). Il packaging in installer (Inno Setup) è il passo successivo.
+```powershell
+python scripts\bundle\build.py          # -> dist\voce\voce.exe
+Compress-Archive -Path dist\voce -DestinationPath voce-windows-x86_64.zip
+ISCC.exe scripts\bundle\voce.iss        # -> dist\voce-immersiva-setup.exe
+```
+
+Su Windows non si compila nulla: `PyAudio`, `ctranslate2`, `onnxruntime`,
+`python-rtmidi` e `soundfile` arrivano come wheel con le DLL dentro
+(`ctranslate2.dll`, `onnxruntime/capi/*.dll`, `libsndfile_x64.dll`); PyAudio e
+rtmidi sono statici (`_portaudio.pyd`, `_rtmidi.pyd`).
+
+Il build produce **due** eseguibili:
+
+- `voce.exe` — con console (stato, tasti, log a video);
+- `vocew.exe` — **senza** finestra console: è quello che aprono i collegamenti,
+  stesso programma, GUI nel browser. I suoi stdout/stderr finiscono in
+  `%LOCALAPPDATA%\voce-immersiva\voce.log`, così un avvio fallito è
+  diagnosticabile.
+
+Il build deve girare **su Windows**: non si cross-compila.
+
+- `voce.iss` installa **per-utente** (`PrivilegesRequired=lowest`, niente UAC) e
+  crea collegamenti su `vocew.exe`: doppio clic → si apre la GUI, nessuna
+  finestra nera.
+- SmartScreen su un installer non firmato mostra un avviso; per una distribuzione
+  pulita serve un certificato di firma del codice.
+- Diversi antivirus segnalano i bundle PyInstaller come falsi positivi: è un
+  problema noto del bootloader, non un'infezione.
+- `freeze_support()` è già chiamato in `app/cli.py`: senza, il multiprocessing
+  "spawn" di RealtimeSTT rilancerebbe l'app all'infinito.
 
 ## Cosa finisce nel bundle
 

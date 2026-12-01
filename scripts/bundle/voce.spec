@@ -106,7 +106,7 @@ a = Analysis(  # noqa: F821 - fornito da PyInstaller
 
 pyz = PYZ(a.pure)  # noqa: F821
 
-exe = EXE(  # noqa: F821
+exe_cli = EXE(  # noqa: F821
     pyz,
     a.scripts,
     [],
@@ -119,8 +119,24 @@ exe = EXE(  # noqa: F821
     console=True,
 )
 
+# Stesso programma senza finestra console: è quello che aprono i collegamenti
+# di Windows (doppio clic -> GUI nel browser). Su Linux è equivalente a voce.
+exe_gui = EXE(  # noqa: F821
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="vocew",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+)
+
 coll = COLLECT(  # noqa: F821
-    exe,
+    exe_cli,
+    exe_gui,
     a.binaries,
     a.datas,
     strip=False,
