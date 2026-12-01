@@ -9,6 +9,7 @@ se c'è, così il primo avvio è offline.
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -18,7 +19,15 @@ REPO = "Systran/faster-whisper-tiny"
 PATTERNS = ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Scarica il modello whisper tiny per il bundle")
+    parser.add_argument("--force", action="store_true", help="riscarica anche se già presente")
+    args = parser.parse_args(argv)
+
+    if not args.force and all((OUT / name).is_file() for name in PATTERNS):
+        print(f"== modello whisper tiny già presente in {OUT}, salto")
+        return 0
+
     try:
         from huggingface_hub import snapshot_download
     except Exception as exc:

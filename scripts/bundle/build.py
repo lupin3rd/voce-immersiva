@@ -199,7 +199,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="crea l'archivio portabile in dist/ (zip su Windows, tar.xz su Linux)",
     )
+    parser.add_argument(
+        "--refresh-data",
+        action="store_true",
+        help="riscarica lessici e modello whisper anche se già presenti",
+    )
     return parser.parse_args(argv)
+
+
+LEXICON_FILES = ("item_it.tsv", "anew_it.tsv", "subtlex_it.tsv.gz")
+
+
+def lexicons_present() -> bool:
+    return all((ROOT / "data" / "lexicons" / name).is_file() for name in LEXICON_FILES)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -212,10 +224,16 @@ def main(argv: list[str] | None = None) -> int:
     install_deps(python, env)
     ensure_spacy_model(python, env)
 
-    print("== lessici (ItEM, ANEW-It, SUBTLEX-IT)")
-    run([str(python), "scripts/fetch_resources.py"], env=env)
+    if lexicons_present() and not args.refresh_data:
+        print("== lessici già presenti, salto il download")
+    else:
+        print("== lessici (ItEM, ANEW-It, SUBTLEX-IT)")
+        run([str(python), "scripts/fetch_resources.py"], env=env)
     print("== modello whisper tiny incluso nel bundle")
-    run([str(python), "scripts/bundle/fetch_models.py"], env=env)
+    model_args = [str(python), "scripts/bundle/fetch_models.py"]
+    if args.refresh_data:
+        model_args.append("--force")
+    run(model_args, env=env)
 
     # Lo stub deve venire PRIMA di site-packages: l'hook di PyInstaller non deve
     # vedere il torch eventualmente installato nel venv.
