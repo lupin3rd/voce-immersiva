@@ -23,10 +23,11 @@ from .audio_devices import describe, list_input_devices
 from .lexicons import Analyzer, Lexicon
 from .outbound import Router, extract
 from .outbound import default_path as default_routing_path
+from .paths import static_dir
 from .pipeline import Config, Pipeline, run_demo
 
 log = logging.getLogger("voce.server")
-STATIC = Path(__file__).resolve().parent / "static"
+STATIC = static_dir()
 HISTORY_MAX = 200
 
 

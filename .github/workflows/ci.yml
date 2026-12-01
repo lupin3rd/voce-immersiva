@@ -2,7 +2,10 @@ name: ci
 
 on:
   push:
+    branches: [master, main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -34,3 +37,46 @@ jobs:
 
       - name: test
         run: python -m pytest
+
+  bundle-linux:
+    name: bundle Linux (torch-free)
+    # Pesante (~750 MB): solo su push verso i rami principali, tag o a mano.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: PortAudio di sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y portaudio19-dev libportaudio2
+
+      - name: build
+        run: ./scripts/bundle/build.sh
+
+      - name: smoke test del bundle
+        run: |
+          ./dist/voce/voce --demo --no-console --no-browser --port 8899 &
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8899/health && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8899/health | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:8899/ | grep -q 'id="audioDevice"'
+
+      - name: pacchetto
+        run: tar -cJf voce-linux-x86_64.tar.xz -C dist voce
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voce-linux-x86_64
+          path: voce-linux-x86_64.tar.xz
+          retention-days: 14

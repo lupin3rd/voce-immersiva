@@ -425,6 +425,26 @@ contato. Su Linux la porta può essere un dispositivo reale o una porta virtuale
 
 ---
 
+## Distribuzione (bundle Linux)
+
+Esiste un bundle **onedir** autoconsistente che non richiede Python né torch
+all'utente finale:
+
+```bash
+./scripts/bundle/build.sh          # ~2 min la prima volta -> dist/voce/voce
+dist/voce/voce --demo             # nessun Python di sistema
+```
+
+Dentro ci sono Python, dipendenze native, lessici, modello spaCy e modello
+whisper `tiny`: il primo avvio è offline. Peso: **~745 MB** (senza torch, che
+qui è uno stub di 8 KB).
+
+Dettagli, trappole (PyAudio/PortAudio, `freeze_support`) e verifica offline:
+[`scripts/bundle/README.md`](scripts/bundle/README.md). Il passo Windows
+(PyInstaller + Inno Setup) riusa lo stesso spec.
+
+---
+
 ## Sviluppo: test e lint
 
 La logica pura (giudizio del filtro, lessici, fonologia, OSC, ciclo di vita del

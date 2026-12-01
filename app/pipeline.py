@@ -70,6 +70,19 @@ def _clean(text: str) -> str:
     return " ".join((text or "").split()).strip()
 
 
+def _resolve_model(name: str) -> str:
+    """Modello incluso nel bundle? Allora usa il percorso locale, offline.
+
+    faster-whisper accetta sia un nome (che scarica da Hugging Face) sia una
+    cartella con ``model.bin``. Nel bundle la cartella c'è già: cosi' il primo
+    avvio non dipende dalla rete.
+    """
+    from .paths import whisper_model_dir
+
+    local = whisper_model_dir(name)
+    return str(local) if (local / "model.bin").exists() else name
+
+
 def _quality(meta: dict, unknown: float | None = None) -> dict:
     """I numeri che dicono se credere al testo (li mostra la GUI)."""
     return {
@@ -215,11 +228,13 @@ class Pipeline:
         from RealtimeSTT import AudioToTextRecorder
 
         cfg = self.config
+        model = _resolve_model(cfg.model)
+        realtime_model = _resolve_model(cfg.realtime_model)
         # il nostro executor gira in un thread del processo principale: carica il
         # modello e lo riscalda prima di aprire il microfono
         if self._executor is None:
             self._executor = WhisperExecutor(
-                model=cfg.model,
+                model=model,
                 device=cfg.device,
                 compute_type=cfg.compute_type,
                 beam_size=cfg.beam_size,
@@ -229,8 +244,8 @@ class Pipeline:
             self._executor.warmup()
 
         kwargs = {
-            "model": cfg.model,
-            "realtime_model_type": cfg.realtime_model,
+            "model": model,
+            "realtime_model_type": realtime_model,
             "language": cfg.language,
             "enable_realtime_transcription": cfg.realtime,
             "use_main_model_for_realtime": False,

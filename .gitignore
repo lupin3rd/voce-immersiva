@@ -9,3 +9,12 @@ data/routing.json
 .portaudio/
 .ruff_cache/
 *.egg-info/
+
+# artefatti di build
+build/
+dist/
+models/
+*.spec.bak
+
+# virtualenv di build del bundle
+.bundle-venv/

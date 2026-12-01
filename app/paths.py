@@ -15,14 +15,28 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
 
 APP_NAME = "voce-immersiva"
 
 
 def bundle_root() -> Path:
-    """Radice del progetto/bundle: ``app/paths.py`` -> ``app/`` -> radice."""
+    """Radice delle risorse: ``_MEIPASS`` se congelato, altrimenti il progetto."""
+    frozen = getattr(sys, "_MEIPASS", None)
+    if frozen:
+        return Path(frozen)
     return Path(__file__).resolve().parent.parent
+
+
+def static_dir() -> Path:
+    """File della GUI (sola lettura)."""
+    return bundle_root() / "app" / "static"
+
+
+def whisper_model_dir(name: str) -> Path:
+    """Cartella di un modello whisper incluso nel bundle (se esiste)."""
+    return bundle_root() / "models" / name
 
 
 def user_data_dir() -> Path:

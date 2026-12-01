@@ -9,27 +9,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PY=3.12
-DEB_DIR=.portaudio
 
-need() { command -v "$1" >/dev/null 2>&1 || { echo "manca '$1'"; exit 1; }; }
+eed() { command -v "$1" >/dev/null 2>&1 || { echo "manca '$1'"; exit 1; }; }
 need uv
-need dpkg-deb
 
 # ---------------------------------------------------------------- portaudio
 # PyAudio ha bisogno degli header e del .so di portaudio. Se non ci sono a
 # livello di sistema, li estraiamo dal pacchetto .deb in una cartella locale.
-if [ ! -f "$DEB_DIR/usr/include/portaudio.h" ]; then
-  echo "== portaudio: estraggo gli header in $DEB_DIR"
-  mkdir -p "$DEB_DIR/deb"
-  ( cd "$DEB_DIR/deb" && apt-get download portaudio19-dev >/dev/null 2>&1 ) || {
-    echo "apt-get download fallito: installa a mano portaudio19-dev (serve root)."; exit 1; }
-  dpkg-deb -x "$DEB_DIR"/deb/*.deb "$DEB_DIR"
-fi
-mkdir -p "$DEB_DIR/lib"
-ln -sf /usr/lib/x86_64-linux-gnu/libportaudio.so.2 "$DEB_DIR/lib/libportaudio.so"
-
-export CPATH="$PWD/$DEB_DIR/usr/include"
-export LIBRARY_PATH="$PWD/$DEB_DIR/lib"
+# shellcheck disable=SC1091
+. scripts/portaudio.sh
+portaudio_env "$PWD" || exit 1
 
 # ------------------------------------------------------------------ python
 echo "== python $PY + venv"
