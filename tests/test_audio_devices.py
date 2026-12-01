@@ -85,3 +85,105 @@ def test_describe_none_and_unknown() -> None:
     assert describe(None, devices) is None
     assert describe(99, devices) is None
     assert describe(2, devices)["name"] == "Scarlett 2i2 USB"
+
+
+# ------------------------------------------------------- annotazione hw/PipeWire
+def test_hw_devices_are_not_recommended_under_pipewire(monkeypatch) -> None:
+    import app.audio_devices as ad
+
+    monkeypatch.setattr(ad, "pipewire_active", lambda: True)
+    devices = [
+        {"index": 0, "name": "FastTrack Pro: USB Audio (hw:2,1)", "maxInputChannels": 2,
+         "defaultSampleRate": 44100.0, "hostApi": 0},
+        {"index": 1, "name": "pulse", "maxInputChannels": 32,
+         "defaultSampleRate": 44100.0, "hostApi": 0},
+    ]
+    out = ad.list_input_devices(FakePyAudio(devices, default_index=1))
+    hw = next(d for d in out if "hw:" in d.name)
+    pulse = next(d for d in out if d.name == "pulse")
+    assert hw.recommended is False
+    assert "PipeWire" in hw.note
+    assert pulse.recommended is True and pulse.note == ""
+
+
+def test_hw_devices_recommended_without_pipewire(monkeypatch) -> None:
+    import app.audio_devices as ad
+
+    monkeypatch.setattr(ad, "pipewire_active", lambda: False)
+    devices = [
+        {"index": 0, "name": "Scheda (hw:1,0)", "maxInputChannels": 2,
+         "defaultSampleRate": 48000.0, "hostApi": 0},
+    ]
+    out = ad.list_input_devices(FakePyAudio(devices, default_index=0))
+    assert out[0].recommended is True and out[0].note == ""
+
+
+# ------------------------------------------------------------------- probe
+class FakeStream:
+    def __init__(self, channels: int) -> None:
+        self.channels = channels
+
+    def start_stream(self) -> None:
+        pass
+
+    def read(self, frames: int, exception_on_overflow: bool = False) -> bytes:
+        return b"\x01\x00" * frames * self.channels
+
+    def stop_stream(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class FakeProbePyAudio:
+    paInt16 = 8
+
+    def __init__(self, ok_channels=(1,)) -> None:
+        self.ok_channels = ok_channels
+        self.device = {"maxInputChannels": 2, "defaultSampleRate": 48000.0}
+
+    def PyAudio(self):
+        return self
+
+    def get_device_info_by_index(self, index):
+        return self.device
+
+    def open(self, **kwargs):
+        channels = kwargs["channels"]
+        if channels not in self.ok_channels:
+            raise OSError(f"invalid number of channels {channels}")
+        return FakeStream(channels)
+
+    def terminate(self) -> None:
+        pass
+
+
+def test_probe_reports_mono_ok() -> None:
+    from app.audio_devices import probe_input_device
+
+    result = probe_input_device(0, FakeProbePyAudio(ok_channels=(1,)))
+    assert result.ok is True
+    assert result.mono_ok is True
+    assert result.best is not None and result.best.channels == 1
+    # i tentativi stereo devono risultare falliti, non ignorati
+    assert any(not a.ok and a.channels == 2 for a in result.attempts)
+
+
+def test_probe_detects_stereo_only_device() -> None:
+    from app.audio_devices import probe_input_device
+
+    result = probe_input_device(0, FakeProbePyAudio(ok_channels=(2,)))
+    assert result.ok is True
+    assert result.mono_ok is False
+    assert result.best is not None and result.best.channels == 2
+    assert result.best.rms_channels is not None and len(result.best.rms_channels) == 2
+
+
+def test_probe_reports_unusable_device() -> None:
+    from app.audio_devices import probe_input_device
+
+    result = probe_input_device(0, FakeProbePyAudio(ok_channels=()))
+    assert result.ok is False
+    assert result.best is None
+    assert result.attempts and all(not a.ok for a in result.attempts)

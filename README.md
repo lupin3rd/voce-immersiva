@@ -151,6 +151,14 @@ altro a destra) ha in cima la sezione **ingresso audio**.
 
 Da riga di comando l'elenco è lo stesso: `.venv/bin/voce --list-devices`.
 
+> **Linux con PipeWire/PulseAudio**: scegli le voci **`default`** o **`pulse`**,
+> non quelle `hw:`. Il mixer di sistema tiene già l'hardware e l'apertura diretta
+> di una `hw:` si blocca; la GUI le marca come sconsigliate. Il cambio
+dispositivo ora fa un **preflight con timeout**: se il device non si apre,
+> risponde con un errore chiaro e **non** ripiega in silenzio sul predefinito.
+> Diagnostica: `.venv/bin/python scripts/probe_audio.py --all --timeout 4`
+> (mostra anche i livelli L/R: un canale muto significa mic sull'ingresso A o B).
+
 Per capire perché una frase è stata scartata, senza microfono:
 
 ```bash

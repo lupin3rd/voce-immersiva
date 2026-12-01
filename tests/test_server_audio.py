@@ -101,19 +101,69 @@ def _fake_devices(monkeypatch) -> None:
     )
 
 
+class _FakeProbe:
+    """Sostituisce il preflight reale (che aprirebbe davvero il dispositivo)."""
+
+    def __init__(self, ok: bool = True, mono_ok: bool = True, error: str | None = None) -> None:
+        self.ok = ok
+        self.mono_ok = mono_ok
+        self.attempts = [type("Attempt", (), {"error": error})()]
+
+    def as_dict(self) -> dict:
+        return {
+            "index": 3,
+            "ok": self.ok,
+            "mono_ok": self.mono_ok,
+            "best": None,
+            "attempts": [],
+        }
+
+
+def _fake_probe(monkeypatch, **kwargs) -> None:
+    probe = _FakeProbe(**kwargs)
+    monkeypatch.setattr("app.server.probe_input_device_safe", lambda *a, **k: probe)
+
+
 def test_audio_switch_restarts_pipeline(monkeypatch) -> None:
     _fake_devices(monkeypatch)
+    _fake_probe(monkeypatch)
     monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
     app = create_app(Config(), demo=False, outbound=False)
     with TestClient(app) as client:
         res = client.post("/api/audio", json={"index": 3})
         assert res.status_code == 200
-        assert res.json() == {"ok": True, "current": 3, "state": "listening"}
+        body = res.json()
+        assert body["ok"] is True and body["current"] == 3
+        assert "probe" in body
         assert app.state.pipeline.restarts == [3]
 
         # null torna al predefinito di sistema
         assert client.post("/api/audio", json={"index": None}).status_code == 200
         assert app.state.pipeline.restarts == [3, None]
+
+
+def test_audio_switch_refused_when_device_cannot_open(monkeypatch) -> None:
+    """Se il dispositivo non si apre, non si riavvia e non si ripiega in silenzio."""
+    _fake_devices(monkeypatch)
+    _fake_probe(monkeypatch, ok=False, mono_ok=False, error="timeout dopo 6s")
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        res = client.post("/api/audio", json={"index": 3})
+        assert res.status_code == 409
+        assert "non apribile" in res.json()["error"]
+        assert app.state.pipeline.restarts == []
+
+
+def test_audio_switch_warns_when_only_stereo(monkeypatch) -> None:
+    _fake_devices(monkeypatch)
+    _fake_probe(monkeypatch, ok=True, mono_ok=False)
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        res = client.post("/api/audio", json={"index": 3})
+        assert res.status_code == 200
+        assert "2 canali" in res.json()["warning"]
 
 
 def test_audio_switch_rejects_unknown_device(monkeypatch) -> None:

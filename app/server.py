@@ -19,7 +19,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .audio_devices import describe, list_input_devices
+from .audio_devices import describe, list_input_devices, probe_input_device_safe
 from .lexicons import Analyzer, Lexicon
 from .outbound import Router, extract
 from .outbound import default_path as default_routing_path
@@ -296,12 +296,43 @@ def create_app(
                 {"ok": False, "error": f"dispositivo {index} non disponibile{detail}"}, 404
             )
 
+        # Preflight: il worker di RealtimeSTT, se l'apertura fallisce, ripiega in
+        # silenzio sul dispositivo predefinito. Apriamo prima noi il dispositivo
+        # (in un processo con timeout) e rifiutiamo il cambio se non risponde.
+        probe = None
+        warning = None
+        if index is not None and index != current_input():
+            probe = await asyncio.to_thread(probe_input_device_safe, index, 6.0)
+            if not probe.ok:
+                reason = probe.attempts[0].error if probe.attempts else "apertura fallita"
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"dispositivo {index} non apribile ({reason}). "
+                            "Se è una voce 'hw:', sotto PipeWire scegli 'default' o 'pulse'."
+                        ),
+                        "probe": probe.as_dict(),
+                    },
+                    409,
+                )
+            if not probe.mono_ok:
+                warning = (
+                    "questo dispositivo si apre solo a 2 canali: RealtimeSTT apre in mono "
+                    "e potrebbe ripiegare sul predefinito. Sotto PipeWire usa 'default' o 'pulse'."
+                )
+
         try:
             await asyncio.to_thread(pipeline.restart_input, index)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
 
-        return JSONResponse({"ok": True, "current": index, "state": pipeline.state})
+        response = {"ok": True, "current": index, "state": pipeline.state}
+        if warning:
+            response["warning"] = warning
+        if probe is not None:
+            response["probe"] = probe.as_dict()
+        return JSONResponse(response)
 
     @app.post("/api/reset")
     async def reset() -> JSONResponse:

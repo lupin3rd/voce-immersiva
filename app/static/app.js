@@ -870,8 +870,11 @@ async function switchAudio(index) {
     });
     const data = await res.json();
     if (data.ok) {
-      el.audioStatus.textContent =
-        index === null ? "ingresso predefinito attivo" : `ingresso ${index} attivo`;
+      el.audioStatus.textContent = data.warning
+        ? `⚠ ${data.warning}`
+        : index === null
+          ? "ingresso predefinito attivo"
+          : `ingresso ${index} attivo`;
     } else {
       el.audioStatus.textContent = `cambio rifiutato: ${data.error || "errore"}`;
       await loadAudio(); // riallinea la select al valore reale
