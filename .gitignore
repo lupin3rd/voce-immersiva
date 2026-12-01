@@ -18,3 +18,6 @@ models/
 
 # virtualenv di build del bundle
 .bundle-venv/
+
+# archivi pronti per la distribuzione
+release/
