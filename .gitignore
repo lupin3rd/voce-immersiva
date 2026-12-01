@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+data/raw/
+data/lexicons/
+data/routing.json
+*.log
+.pytest_cache/
+.portaudio/
+.ruff_cache/
+*.egg-info/

@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>voce immersiva · live</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='%237fd1a0'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="dot" id="stateDot" data-state="loading"></span>
+    <span class="brand-name">voce&nbsp;immersiva</span>
+    <span class="brand-state" id="stateLabel">caricamento…</span>
+  </div>
+  <div class="readouts">
+    <div class="readout"><span class="k">parziale</span><span class="v" id="mPartial">—</span></div>
+    <div class="readout"><span class="k">finale</span><span class="v" id="mFinal">—</span></div>
+    <div class="readout"><span class="k">rtf</span><span class="v" id="mRtf">—</span></div>
+    <div class="readout"><span class="k">frasi</span><span class="v" id="mCount">0</span></div>
+    <div class="readout"><span class="k">scarti</span><span class="v" id="mRej">0</span></div>
+    <canvas id="spark" width="140" height="26" aria-hidden="true"></canvas>
+  </div>
+  <div class="engine" id="engine">—</div>
+  <button class="route-open" id="routeOpen" title="scegli cosa mandare in OSC / MIDI">
+    instradamento <span class="badge" id="routeBadge">0</span>
+  </button>
+</header>
+
+<main class="stage">
+  <section class="transcript" id="transcript" aria-live="polite">
+    <div class="history" id="history"></div>
+    <div class="live" id="live">
+      <p class="hint">In ascolto. Parla, oppure avvia la demo: <code>voce --demo</code></p>
+    </div>
+  </section>
+
+  <aside class="inspector">
+    <div class="panel" id="wordPanel">
+      <div class="panel-head">
+        <span class="eyebrow">parola</span>
+        <span class="follow" id="followTag">segue l'ultima</span>
+      </div>
+      <div class="word-head">
+        <h1 id="wText">—</h1>
+        <p class="word-meta" id="wMeta"></p>
+      </div>
+      <div class="emotions" id="wEmotions"></div>
+      <dl class="norms" id="wNorms"></dl>
+    </div>
+
+    <div class="panel" id="sentencePanel">
+      <div class="panel-head"><span class="eyebrow">frase</span></div>
+      <div class="sentence-emotion" id="sEmotion">—</div>
+      <div class="gauges" id="sGauges"></div>
+      <div class="timing" id="sTiming"></div>
+      <div class="reject" id="sReject"></div>
+      <div class="quality" id="sQuality"></div>
+      <div class="cover" id="sCover"></div>
+    </div>
+  </aside>
+</main>
+
+<div class="scrim" id="routeScrim" hidden></div>
+
+<aside class="drawer" id="routeDrawer" hidden aria-label="instradamento OSC e MIDI">
+  <header class="drawer-head">
+    <div>
+      <span class="eyebrow">instradamento</span>
+      <p class="drawer-sub" id="routeStatus">carico…</p>
+    </div>
+    <button class="btn" id="routeClose">chiudi</button>
+  </header>
+
+  <div class="drawer-globals">
+    <label class="field"><span>OSC host</span><input id="oscHost" spellcheck="false" /></label>
+    <label class="field"><span>porta OSC</span><input id="oscPort" type="number" min="1" max="65535" /></label>
+    <label class="field wide"><span>uscita MIDI</span><select id="midiPort"></select></label>
+    <label class="field chk wide">
+      <input type="checkbox" id="sendPartials" />
+      <span>manda anche i parziali (non solo le frasi chiuse)</span>
+    </label>
+  </div>
+
+  <p class="drawer-help">
+    Un click su <b>OSC</b> o <b>MIDI</b> accende quel canale per quel valore;
+    accendili entrambi per mandarlo a tutti e due. Ogni valore è rimappato dal
+    suo range di origine (es. valenza 1–9) al range di destinazione
+    (MIDI <b>1–127</b>, OSC <b>0–1</b>). <b>↗</b> manda una prova subito.
+  </p>
+
+  <div class="route-groups" id="routeGroups"></div>
+  <footer class="drawer-foot" id="routeFoot">—</footer>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

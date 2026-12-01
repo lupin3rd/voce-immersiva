@@ -1,0 +1,413 @@
+"""Ponte tra RealtimeSTT e la GUI.
+
+Il recorder gira in un thread dedicato (multiprocessing interno per i modelli),
+gli eventi escono da un solo punto: ``emit(event: dict)``. Il server passa una
+funzione che li rimette nel loop asyncio con ``call_soon_threadsafe``.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+from .asr import GateConfig, WhisperExecutor, judge, unknown_ratio
+
+log = logging.getLogger("voce.pipeline")
+
+
+@dataclass
+class Config:
+    model: str = "tiny"
+    realtime_model: str = "tiny"
+    language: str = "it"
+    device: str = "cpu"
+    compute_type: str = "int8"
+    beam_size: int = 3
+    realtime_beam_size: int = 1
+    realtime_pause: float = 0.2
+    post_speech_silence: float = 0.6
+    min_recording: float = 0.3
+    vad_sensitivity: float = 0.4
+    input_device: int | None = None
+    initial_prompt: str | None = None
+    realtime: bool = True
+    gate: GateConfig = field(default_factory=GateConfig)
+
+
+@dataclass
+class Stats:
+    partial_ms: deque = field(default_factory=lambda: deque(maxlen=20))
+    final_ms: deque = field(default_factory=lambda: deque(maxlen=20))
+    speech_ms: deque = field(default_factory=lambda: deque(maxlen=20))
+    rejected: int = 0
+
+    def add_final(self, final_ms: float, speech_ms: float) -> None:
+        self.final_ms.append(final_ms)
+        self.speech_ms.append(speech_ms)
+
+    def payload(self) -> dict:
+        def avg(values: deque) -> float | None:
+            return round(sum(values) / len(values), 1) if values else None
+
+        return {
+            "rejected": self.rejected,
+            "partial_ms": round(self.partial_ms[-1], 1) if self.partial_ms else None,
+            "final_ms": round(self.final_ms[-1], 1) if self.final_ms else None,
+            "final_ms_avg": avg(self.final_ms),
+            "speech_ms_avg": avg(self.speech_ms),
+            # real time factor: quanto tempo di calcolo per secondo di parlato
+            "rtf_avg": round((avg(self.final_ms) or 0) / (avg(self.speech_ms) or 1), 2)
+            if self.final_ms
+            else None,
+            "utterances": len(self.final_ms),
+        }
+
+
+def _clean(text: str) -> str:
+    return " ".join((text or "").split()).strip()
+
+
+def _quality(meta: dict, unknown: float | None = None) -> dict:
+    """I numeri che dicono se credere al testo (li mostra la GUI)."""
+    return {
+        "no_speech_prob": meta.get("no_speech_prob"),
+        "avg_logprob": meta.get("avg_logprob"),
+        "compression_ratio": meta.get("compression_ratio"),
+        "rms": meta.get("rms"),
+        "unknown_ratio": unknown,
+    }
+
+
+def _timings(meta: dict, final_ms: float | None) -> list[dict]:
+    """Ritardo di comparsa di ogni parola, in ms dall'inizio della frase.
+
+    Il testo finale arriva tutto insieme alla fine dell'utterance: quindi la
+    prima parola di una frase di 5 s compare ~5 s dopo essere stata pronunciata.
+    E' il numero che dice se un ASR a blocchi puo' comandare un'immagine.
+    """
+    words = meta.get("words") or []
+    if not words or final_ms is None:
+        return []
+    audio_s = float(meta.get("audio_seconds") or 0.0)
+    out: list[dict] = []
+    for w in words:
+        start = float(w.get("start") or 0.0)
+        end = float(w.get("end") or start)
+        delay = final_ms + max(0.0, audio_s - start) * 1000.0
+        out.append(
+            {
+                "w": w.get("w", ""),
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "dur": round(max(0.0, end - start), 3),
+                "p": w.get("p"),
+                "delay_ms": round(delay, 1),
+            }
+        )
+    return out
+
+
+class Pipeline:
+    """Ciclo di ascolto continuo con callback parziali e finali."""
+
+    def __init__(self, config: Config, emit, lexicon=None) -> None:
+        self.config = config
+        self.emit = emit
+        self.lexicon = lexicon
+        self.stats = Stats()
+        self.state = "starting"
+        self.ready = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._recorder = None
+        self._executor = None
+        self._last_partial = ""
+        self._last_final = ""
+        self._t_start = 0.0
+        self._t_stop = 0.0
+        self._partial_seen = False
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="stt", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 8.0) -> None:
+        """Chiude il recorder e aspetta che il thread di trascrizione esca.
+
+        Il thread gira su `recorder.text(...)`: la shutdown del recorder lo
+        sblocca. Se dopo `timeout` è ancora vivo lo diciamo, invece di fingersi
+        chiusi (il thread è daemon, quindi non tiene in vita il processo).
+        """
+        self._stop.set()
+        if self._recorder is not None:
+            # RealtimeSTT registra come ERROR (con traceback) il fatto che il suo
+            # motore faster-whisper non abbia un close(): e' un difetto noto della
+            # libreria, non un guasto nostro, e sporca la chiusura in console.
+            # Resta visibile con --verbose.
+            if not logging.getLogger("voce").isEnabledFor(logging.DEBUG):
+                logging.getLogger("realtimestt").setLevel(logging.CRITICAL)
+            try:
+                self._recorder.shutdown()
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+            if self._thread.is_alive():
+                log.warning("il thread di trascrizione non si e' chiuso entro %.0fs", timeout)
+
+    def _emit(self, event: dict) -> None:
+        try:
+            self.emit(event)
+        except Exception:  # pragma: no cover
+            log.exception("emit fallito")
+
+    def _set_state(self, state: str) -> None:
+        self.state = state
+        self._emit({"type": "state", "state": state})
+
+    # ------------------------------------------------------------- recorder
+    def _build_recorder(self):
+        from RealtimeSTT import AudioToTextRecorder
+
+        cfg = self.config
+        # il nostro executor gira in un thread del processo principale: carica il
+        # modello e lo riscalda prima di aprire il microfono
+        self._executor = WhisperExecutor(
+            model=cfg.model,
+            device=cfg.device,
+            compute_type=cfg.compute_type,
+            beam_size=cfg.beam_size,
+            language=cfg.language,
+            initial_prompt=cfg.initial_prompt,
+        )
+        self._executor.warmup()
+
+        kwargs = {
+            "model": cfg.model,
+            "realtime_model_type": cfg.realtime_model,
+            "language": cfg.language,
+            "enable_realtime_transcription": cfg.realtime,
+            "use_main_model_for_realtime": False,
+            "realtime_processing_pause": cfg.realtime_pause,
+            "device": cfg.device,
+            "compute_type": cfg.compute_type,
+            "beam_size": cfg.beam_size,
+            "beam_size_realtime": cfg.realtime_beam_size,
+            "silero_sensitivity": cfg.vad_sensitivity,
+            "post_speech_silence_duration": cfg.post_speech_silence,
+            "min_length_of_recording": cfg.min_recording,
+            "input_device_index": cfg.input_device,
+            "level": logging.WARNING,
+            "no_log_file": True,
+            "spinner": False,
+            "ensure_sentence_starting_uppercase": True,
+            "ensure_sentence_ends_with_period": False,
+            "transcription_executor": self._executor,
+            "final_transcription_word_timestamps": True,
+            "on_vad_start": self._on_vad_start,
+            "on_vad_stop": self._on_vad_stop,
+            "on_realtime_transcription_update": self._on_partial,
+            "on_realtime_transcription_stabilized": self._on_stable,
+        }
+        if cfg.initial_prompt:
+            kwargs["initial_prompt"] = cfg.initial_prompt
+        return AudioToTextRecorder(**kwargs)
+
+    def _run(self) -> None:
+        try:
+            self._set_state("loading")
+            self._recorder = self._build_recorder()
+            self.ready = True
+            self._set_state("listening")
+            while not self._stop.is_set():
+                self._recorder.text(self._on_final)
+        except Exception as exc:  # pragma: no cover - dipende dall'hardware
+            log.exception("pipeline interrotta")
+            self._emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+            self._set_state("error")
+
+    # ------------------------------------------------------------ callbacks
+    def _on_vad_start(self) -> None:
+        self._t_start = time.monotonic()
+        self._partial_seen = False
+        self._last_partial = ""
+        self._set_state("recording")
+
+    def _on_vad_stop(self) -> None:
+        self._t_stop = time.monotonic()
+        self._set_state("transcribing")
+
+    def _on_partial(self, text: str) -> None:
+        text = _clean(text)
+        if not text or text == self._last_partial:
+            return
+        self._last_partial = text
+        elapsed = (time.monotonic() - self._t_start) * 1000 if self._t_start else None
+        # metrica utile: quanto ci mette il PRIMO testo a comparire, non
+        # quanto e' passato dall'inizio della frase all'ultimo aggiornamento
+        if elapsed is not None and not self._partial_seen:
+            self._partial_seen = True
+            self.stats.partial_ms.append(elapsed)
+        self._emit(
+            {
+                "type": "partial",
+                "text": text,
+                "since_start_ms": round(elapsed, 1) if elapsed else None,
+                "metrics": self.stats.payload(),
+            }
+        )
+
+    def _on_stable(self, text: str) -> None:
+        text = _clean(text)
+        if text and text != self._last_partial:
+            self._last_partial = text
+            self._emit(
+                {"type": "partial", "text": text, "stabilized": True, "metrics": self.stats.payload()}
+            )
+
+    def _on_final(self, text: str) -> None:
+        text = _clean(text)
+        meta = getattr(self._recorder, "last_transcription_metadata", None) or {}
+        now = time.monotonic()
+        final_ms = (now - self._t_stop) * 1000 if self._t_stop else None
+        speech_ms = (self._t_stop - self._t_start) * 1000 if self._t_stop and self._t_start else None
+
+        unknown = None
+        if self.lexicon is not None and text:
+            unknown = unknown_ratio(text, self.lexicon, self.config.gate.unknown_zipf)
+        ok, reason = judge(text, meta, self.config.gate, unknown)
+        if not ok:
+            self.stats.rejected += 1
+            self._emit(
+                {
+                    "type": "rejected",
+                    "text": text,
+                    "reason": reason,
+                    "metric": _quality(meta, unknown),
+                    "metrics": self.stats.payload(),
+                }
+            )
+            self._set_state("listening")
+            return
+
+        if not text or text == self._last_final:
+            self._set_state("listening")
+            return
+        self._last_final = text
+
+        if final_ms is not None and speech_ms is not None:
+            self.stats.add_final(final_ms, speech_ms)
+        timings = _timings(meta, final_ms)
+        self._emit(
+            {
+                "type": "final",
+                "text": text,
+                "final_ms": round(final_ms, 1) if final_ms is not None else None,
+                "speech_ms": round(speech_ms, 1) if speech_ms is not None else None,
+                "timings": timings,
+                "quality": _quality(meta, unknown),
+                "words": [],
+                "metrics": self.stats.payload(),
+            }
+        )
+        self._set_state("listening")
+
+
+# --------------------------------------------------------------------- demo
+DEMO_SCRIPT = """
+La notte era fredda e il tavolo di legno scricchiolava sotto il peso dei bicchieri.
+Ho paura, non voglio restare qui da sola con questa luce addosso.
+I bambini correvano felici verso il fuoco, gridando il nome di mia madre.
+Nessuno sapeva che il treno sarebbe arrivato alle tre del mattino.
+""".strip()
+
+
+def run_demo(emit, script: str = DEMO_SCRIPT, delay: float = 0.18, loop: bool = True) -> None:
+    """Simula il flusso del recognizer (per sviluppare la GUI senza microfono)."""
+
+    def runner() -> None:
+        stats = Stats()
+        sentences = [s.strip() for s in script.split(".") if s.strip()]
+        while True:
+            for index, sentence in enumerate(sentences):
+                words = sentence.split()
+                partial: list[str] = []
+                emit({"type": "state", "state": "recording"})
+                for word in words:
+                    partial.append(word)
+                    since_start = len(partial) * delay * 1000
+                    if len(partial) == 1:
+                        stats.partial_ms.append(since_start)
+                    emit(
+                        {
+                            "type": "partial",
+                            "text": " ".join(partial),
+                            "since_start_ms": since_start,
+                            "metrics": stats.payload(),
+                        }
+                    )
+                    time.sleep(delay)
+                speech_ms = len(words) * delay * 1000
+                final_ms = 480 + 26 * len(words)
+
+                # ogni tanto simula uno scarto del filtro: serve a vedere la GUI
+                if index % 4 == 3:
+                    stats.rejected += 1
+                    emit(
+                        {
+                            "type": "rejected",
+                            "text": "sottotitoli a cura di",
+                            "reason": "probabile silenzio (p_no_speech 0.88)",
+                            "metric": {
+                                "no_speech_prob": 0.88,
+                                "avg_logprob": -0.74,
+                                "compression_ratio": 1.1,
+                                "rms": 0.0021,
+                            },
+                            "metrics": stats.payload(),
+                        }
+                    )
+                    time.sleep(0.6)
+                    continue
+
+                stats.add_final(final_ms, speech_ms)
+                timings = []
+                for i, word in enumerate(words):
+                    start = i * delay
+                    timings.append(
+                        {
+                            "w": word,
+                            "start": round(start, 3),
+                            "end": round(start + delay, 3),
+                            "dur": round(delay, 3),
+                            "p": 0.9,
+                            "delay_ms": round(final_ms + max(0.0, speech_ms / 1000 - start) * 1000, 1),
+                        }
+                    )
+                emit(
+                    {
+                        "type": "final",
+                        "text": " ".join(partial) + ".",
+                        "final_ms": final_ms,
+                        "speech_ms": speech_ms,
+                        "timings": timings,
+                        "quality": {
+                            "no_speech_prob": 0.02,
+                            "avg_logprob": -0.31,
+                            "compression_ratio": 1.4,
+                            "rms": 0.06,
+                        },
+                        "words": [],
+                        "metrics": stats.payload(),
+                    }
+                )
+                emit({"type": "state", "state": "listening"})
+                time.sleep(1.2)
+            if not loop:
+                return
+
+    threading.Thread(target=runner, name="demo", daemon=True).start()

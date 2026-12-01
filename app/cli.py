@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import threading
+import webbrowser
+from pathlib import Path
+
+
+def list_devices() -> int:
+    import pyaudio
+
+    pa = pyaudio.PyAudio()
+    try:
+        default = pa.get_default_input_device_info()
+    except OSError:
+        default = None
+    print(f"{'idx':>3}  {'ch':>2}  {'sr':>6}  nome")
+    for i in range(pa.get_device_count()):
+        info = pa.get_device_info_by_index(i)
+        if info.get("maxInputChannels", 0) < 1:
+            continue
+        mark = "*" if default and default.get("index") == i else " "
+        print(
+            f"{mark}{i:>3}  {int(info['maxInputChannels']):>2}  "
+            f"{int(info['defaultSampleRate']):>6}  {info['name'][:52]}"
+        )
+    pa.terminate()
+    return 0
+
+
+def _build_gate(args):
+    """Preset + override espliciti da riga di comando."""
+    from .asr import GATE_PRESETS, GateConfig
+
+    if args.gate == "off":
+        return GateConfig(enabled=False)
+    params = dict(GATE_PRESETS.get(args.gate, {}))
+    for key, value in (
+        ("min_rms", args.min_rms),
+        ("no_speech_prob", args.no_speech),
+        ("logprob", args.logprob),
+        ("compression_ratio", args.compression),
+        ("max_unknown_ratio", args.unknown_ratio),
+    ):
+        if value is not None:
+            params[key] = value
+    return GateConfig(**params)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="voce",
+        description="Trascrizione italiana in tempo reale con profilo lessicale delle parole.",
+    )
+    parser.add_argument("--model", default="tiny", help="modello finale faster-whisper (default: tiny)")
+    parser.add_argument("--realtime-model", default="tiny", help="modello per l'anteprima in tempo reale")
+    parser.add_argument("--language", default="it", help="codice lingua (default: it)")
+    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"], help="default: cpu")
+    parser.add_argument("--compute-type", default=None, help="int8 / float16 / float32 (auto per device)")
+    parser.add_argument("--beam-size", type=int, default=3)
+    parser.add_argument("--realtime-beam-size", type=int, default=1)
+    parser.add_argument("--vad-sensitivity", type=float, default=0.4, help="0..1, default 0.4")
+    parser.add_argument("--silence", type=float, default=0.6, help="silenzio finale in secondi (default 0.6)")
+    parser.add_argument("--mic", type=int, default=None, help="indice del dispositivo di input")
+    parser.add_argument("--list-devices", action="store_true", help="elenca i microfoni e esce")
+    parser.add_argument("--demo", action="store_true", help="simula la trascrizione senza microfono")
+    parser.add_argument(
+        "--gate",
+        choices=["normal", "strict", "loose", "off"],
+        default="normal",
+        help="filtro anti-allucinazione (default: normal)",
+    )
+    parser.add_argument("--min-rms", type=float, default=None, help="energia minima del segnale")
+    parser.add_argument("--no-speech", type=float, default=None, help="soglia P(non parlato)")
+    parser.add_argument("--logprob", type=float, default=None, help="log-prob minimo del decoder")
+    parser.add_argument("--compression", type=float, default=None, help="soglia di testo ripetitivo")
+    parser.add_argument("--unknown-ratio", type=float, default=None, help="quota massima di parole fuori vocabolario")
+    parser.add_argument("--no-realtime", action="store_true", help="solo trascrizione finale (meno CPU)")
+    parser.add_argument(
+        "--no-outbound",
+        action="store_true",
+        help="disattiva l'uscita OSC/MIDI (resta solo la GUI)",
+    )
+    parser.add_argument(
+        "--routing",
+        default=None,
+        metavar="FILE",
+        help="file di configurazione OSC/MIDI (default: data/routing.json)",
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8848)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument(
+        "--no-console",
+        action="store_true",
+        help="avvia senza console interattiva (per systemd, docker, pipe)",
+    )
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s  %(levelname)-7s %(name)-14s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    # le librerie audio/modello sono molto verbose: restano silenziose
+    for noisy in ("RealtimeSTT", "realtimestt", "faster_whisper", "onnxruntime",
+                  "urllib3", "httpx", "httpx2"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    if args.list_devices:
+        return list_devices()
+
+    from .pipeline import Config
+    from .server import create_app
+
+    compute_type = args.compute_type or ("float16" if args.device == "cuda" else "int8")
+    config = Config(
+        model=args.model,
+        realtime_model=args.realtime_model,
+        language=args.language,
+        device=args.device,
+        compute_type=compute_type,
+        beam_size=args.beam_size,
+        realtime_beam_size=args.realtime_beam_size,
+        vad_sensitivity=args.vad_sensitivity,
+        post_speech_silence=args.silence,
+        input_device=args.mic,
+        realtime=not args.no_realtime,
+        gate=_build_gate(args),
+    )
+
+    routing_path = Path(args.routing).expanduser() if args.routing else None
+    app = create_app(config, demo=args.demo, routing_path=routing_path, outbound=not args.no_outbound)
+    url = f"http://{args.host}:{args.port}"
+    banner = [
+        f"  voce immersiva · {'demo' if args.demo else 'microfono'}",
+        f"  GUI        {url}",
+        (
+            f"  modello    {config.model} (anteprima: {config.realtime_model or 'off'})"
+            f" · {config.device} · {config.compute_type}"
+        ),
+        f"  lingua     {config.language}",
+        (
+            f"  uscita     {'disattivata' if args.no_outbound else (routing_path or 'data/routing.json')}"
+            f"  (OSC/MIDI si configurano dalla GUI)"
+        ),
+    ]
+    if config.gate.enabled:
+        banner.append(
+            f"  filtro     rms>{config.gate.min_rms} · p_no_speech<{config.gate.no_speech_prob}"
+            f" · logprob>{config.gate.logprob} · compressione<{config.gate.compression_ratio}"
+        )
+    else:
+        banner.append("  filtro     disattivato")
+
+    # la console serve solo con un terminale vero: in pipe/systemd/docker si
+    # torna al comportamento classico (bloccante, segnali gestiti da uvicorn)
+    interactive = not args.no_console and sys.stdin is not None and sys.stdin.isatty()
+    if interactive:
+        from .console import run as run_console
+
+        return run_console(
+            app, config, args.host, args.port, banner, open_browser=not args.no_browser
+        )
+
+    print()
+    for line in banner:
+        print(line)
+    print()
+    sys.stdout.flush()
+    if not args.no_browser:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+
+    import uvicorn
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

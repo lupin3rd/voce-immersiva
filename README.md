@@ -1,0 +1,410 @@
+# voce immersiva
+
+Prototipo: microfono → trascrizione italiana **in tempo reale** → profilo
+lessicale ed emotivo di ogni parola, in una GUI minimale nel browser.
+
+Nasce dal documento [`docs/analisi-voce-in-scena.md`](docs/analisi-voce-in-scena.md):
+serve a rispondere con i numeri, non con le opinioni, a due domande.
+
+1. **Quanto tardi arriva la parola?** (latency budget scenico: ~1 s per il testo)
+2. **Che cosa si può dire di una parola mentre viene pronunciata?** (lessico,
+   emozione, concretezza, frequenza, fonologia)
+
+---
+
+## Perché Python (e non Rust/Go/C++)
+
+La domanda "quale linguaggio è più performante" qui è mal posta: **il costo non
+è nel linguaggio, è nell'inferenza del modello**.
+
+- `RealtimeSTT` è Python, ma il lavoro pesante lo fanno C++/C: CTranslate2
+  (faster-whisper) per l'ASR, ONNX Runtime per il VAD, PyAudio/PortAudio per l'I/O.
+  Python fa da orchestrazione: callback, code, WebSocket. Il suo overhead è
+  dell'ordine dei **millisecondi**, contro i **centinaia di millisecondi** del
+  modello. RISCRIVERE in Rust l'orchestrazione non sposta il numero che conta.
+- Il collo di bottiglia reale è: (a) quanti token decodifica il modello, (b) la
+  policy di ri-decodifica del buffer, (c) il VAD che decide quando chiudere la
+  frase. Nessuna delle tre dipende dal linguaggio di alto livello.
+- Per una **GUI che si aggiorna 5-20 volte al secondo** il browser è la scelta
+  più economica e più veloce da iterare: WebSocket + DOM, zero framework,
+  nessun toolkit nativo da compilare. Una GUI Qt sarebbe più lenta da
+  sviluppare e non più reattiva.
+
+Quindi: **Python per il motore, HTML/CSS/JS per il display, un solo processo.**
+Se un giorno servisse una latenza garantita < 200 ms, la strada non è "riscrivere
+in Rust" ma **cambiare motore** (Zipformer/sherpa-onnx streaming, o Parakeet su
+GPU): a quel punto `app/pipeline.py` è l'unico file da rimpiazzare, perché è
+l'unico che conosce RealtimeSTT.
+
+---
+
+## Numeri misurati (questa macchina, CPU)
+
+i7-12700H, 20 thread, `faster-whisper tiny` + `int8`, microfono di sistema,
+italiano, nessuna GPU (la RTX 3050 da 4 GB è rimasta spenta di proposito).
+
+| Metrica | Valore | Come si legge |
+|---|---|---|
+| primo testo parziale dopo l'attacco della voce | **340–710 ms** | sotto il budget di ~1 s; dipende dal riscaldamento del modello di anteprima |
+| testo finale dopo la fine della frase | **250–290 ms** (media 249) | l'utente non lo percepisce |
+| RTF (calcolo / durata del parlato) | **0,05–0,08** | il 5-8% di un core: 12-20× più veloce del tempo reale |
+| copertura lessicale su una frase di prova | **~60%** dei token (100% delle parole di contenuto) | vedi §Lessici |
+| ritardo della **prima parola** di una frase di 8,7 s | **8,7 s** | è il numero che condanna l'ASR a blocchi, vedi §Ritardi |
+
+Con `--model small` il finale scende a ~4-6% di WER (invece del ~15-25% di
+`tiny`) al costo di ~3× il tempo di trascrizione: resta abbondantemente in
+tempo reale. Il default `tiny` è una scelta di **velocità massima**, come
+richiesto: serve a vedere il sistema girare, non a fare teatro.
+
+> Avvertenza già scritta nel documento di analisi: con `tiny` un italiano
+> corretto non è garantito. Su rumore di fondo il modello **allucina** (loop di
+> frasi tipo "Odio, siccome…"). È un difetto noto di Whisper, non del
+> prototipo. Con `--model small` il fenomeno si riduce molto.
+
+---
+
+## Come si usa
+
+```bash
+./scripts/setup.sh          # venv, torch CPU, RealtimeSTT, spaCy, lessici
+.venv/bin/voce --demo       # GUI con trascrizione simulata (nessun microfono)
+.venv/bin/voce              # microfono vero, tiny su CPU
+.venv/bin/voce --model small
+.venv/bin/voce --list-devices --mic 3
+```
+
+La GUI si apre su <http://127.0.0.1:8848>. `--no-browser` per non aprirla.
+
+### Console: avvio, stato, chiusura pulita
+
+Con un terminale vero `voce` non si blocca: stampa il banner, aspetta che i
+lessici e il modello siano pronti, poi mostra un blocco di stato e resta in
+ascolto di un tasto.
+
+```
+== stato
+  server        in ascolto su 127.0.0.1:8848                        ok
+  lessici       ItEM 29.999 · ANEW-It 1.121 · SUBTLEX 505.101       ok
+  analizzatore  spacy:core_news_sm                                  ok
+  modello       tiny · cpu · int8                                   pronto
+  filtro        rms>0.004 · p_ns<0.6 · lp>-0.85 · cr<2.4            attivo
+  OSC           127.0.0.1:9000                                      pronto
+  MIDI          Midi Through:Midi Through Port-0 14:0               pronto
+
+  premi q per chiudere · b apre la GUI · s ripete lo stato · ? aiuto
+```
+
+| tasto | cosa fa |
+|---|---|
+| `q` | chiude: uvicorn ferma la lifespan → `Pipeline.stop()` (recorder + thread di trascrizione) e `Router.close()` (porta MIDI e socket OSC). Il tempo di chiusura viene stampato. |
+| `b` | riapre la GUI nel browser |
+| `s` | ripete il blocco di stato (utile se il modello stava ancora scaldando) |
+| `?` | promemoria dei tasti |
+
+`Ctrl+C`, `Ctrl+D` e `SIGTERM` fanno la stessa cosa di `q`: **nessun processo
+lasciato a metà**. Durante il riscaldamento del modello la console scrive
+`carico il modello… (Ns, una volta sola)` e non finge che sia tutto pronto.
+
+Senza terminale (stdin in pipe, systemd, docker) la console non parte e si torna
+a `uvicorn` bloccante con i segnali gestiti da lui: `--no-console` forza questo
+comportamento anche da terminale.
+
+| flag | default | note |
+|---|---|---|
+| `--model` | `tiny` | modello finale (faster-whisper) |
+| `--realtime-model` | `tiny` | modello dell'anteprima mentre parli |
+| `--no-realtime` | — | disattiva l'anteprima: metà CPU, solo testo finale |
+| `--device` | `cpu` | `cuda` + `--compute-type float16` se hai i runtime CUDA |
+| `--vad-sensitivity` | `0.4` | alza se il VAD stacca le frasi, abbassa in stanze rumorose |
+| `--silence` | `0.6` | silenzio (s) che chiude la frase |
+| `--mic` | default | indice da `--list-devices` |
+| `--gate` | `normal` | `normal` / `strict` / `loose` / `off` |
+| `--logprob`, `--no-speech`, `--min-rms`, `--unknown-ratio` | preset | override puntuali del filtro |
+| `--demo` | — | trascrizione finta, utile per lavorare sulla GUI |
+| `--no-console` | — | niente prompt interattivo (systemd, docker, pipe) |
+| `--no-outbound` | — | disattiva OSC/MIDI (solo GUI) |
+| `--routing` | `data/routing.json` | file di configurazione dell'instradamento |
+
+Endpoint utili: `GET /health`, `POST /api/reset`, `WS /ws`,
+`GET/PUT /api/routing`, `POST /api/routing/test`.
+
+Per capire perché una frase è stata scartata, senza microfono:
+
+```bash
+.venv/bin/python scripts/inspect_audio.py prova.wav          # preset normal
+.venv/bin/python scripts/inspect_audio.py prova.wav --gate loose
+```
+
+
+---
+
+## Cosa mostra la GUI
+
+![La GUI di voce immersiva, in modalità demo](docs/img/gui.png)
+
+- **Trascrizione live**: la frase in corso a caratteri grandi, le frasi chiuse
+  sopra, in ordine.
+- **Ogni parola è colorata** secondo l'emozione dominante (ItEM, 8 emozioni di
+  Plutchik), con intensità proporzionale alla *salienza*. Le parole funzionali
+  (articoli, preposizioni, ausiliari) restano grigie di proposito. Le parole
+  rare hanno peso tipografico maggiore (frequenza SUBTLEX-IT).
+- **Pannello "parola"**: lemma, parte del discorso, sillabe, le 8 emozioni con
+  barre, e le norme psicologiche disponibili (valenza, arousal, dominanza,
+  concretezza, immaginabilità, familiarità), frequenza zipf, durezza/morbidezza
+  fonetica. Clicca una parola per bloccarla (`Esc` per tornare a "segue l'ultima").
+- **Pannello "frase"**: emozione dominante aggregata, valenza/arousal/concretezza
+  medie, quante parole il lessico conosce.
+- **Barra in alto**: stato (in ascolto / parla / trascrivo), latenza del primo
+  parziale, latenza media del finale, RTF, numero di frasi, e uno sparkline delle
+  ultime latenze (verde < 700 ms, ambra < 1,2 s, rosso oltre).
+
+### Filtro anti-allucinazione
+
+Con `tiny` il modello inventa frasi su rumore, respiri, applausi. Il filtro
+lavora su cinque segnali che arrivano da faster-whisper e dall'audio, e ogni
+scarto viene **mostrato** (testo scartato + motivo + numeri) invece che nascosto:
+
+| segnale | cosa misura | soglia `normal` |
+|---|---|---|
+| `rms` | energia del buffer | > 0,004 (~-48 dBFS) |
+| `p_ns` | P(non parlato) del segmento | < 0,60 |
+| `lp` | log-prob medio del decoder | > -0,85 |
+| `cr` | compressione del testo (loop) | < 2,40 |
+| `voc` | quota di parole fuori dal vocabolario d'uso (SUBTLEX) | < 0,20, applicata solo se `lp < -0,55` |
+
+Preset: `--gate normal` (default), `--gate strict`, `--gate loose`, `--gate off`.
+Le singole soglie si sovrascrivono: `--logprob -1.1`, `--min-rms 0.003`, ecc.
+
+> **Stanza rumorosa**: se lo stato resta su "parla" anche in silenzio, il rumore
+> di fondo tiene aperto il VAD. Abbassa la sensibilità (`--vad-sensitivity 0.3`)
+> e accorcia il silenzio di chiusura (`--silence 0.4`).
+>
+> **Se domani spariscono frasi vere**, il motivo è quasi sempre `lp`: la GUI
+> mostra il numero accanto a ogni frase accettata e accanto a ogni scarto. Se le
+> frasi buone stanno intorno a -0,95, rilancia con `--gate loose` o
+> `--logprob -1.1`. Il filtro è pensato per essere **visto e corretto**, non
+> creduto sulla parola.
+
+Misura di riferimento fatta con voce sintetica (espeak-ng, italiano, 6 frasi ×
+2 velocità): `lp` va da **-0,66 a -1,03** anche quando la trascrizione è quasi
+giusta. La voce sintetica è il caso peggiore (Whisper è addestrato su voce
+umana), ma dice una cosa importante: **la soglia -0,85 va verificata sul campo**,
+e `loose` (-1,15) esiste per questo.
+
+### Ritardi per parola
+
+Ogni parola riceve il timestamp di inizio/fine (`final_transcription_word_timestamps`
+→ executor proprio → `metadata["words"]`) e il **ritardo di comparsa**:
+
+```
+ritardo(parola) = latenza_finale + (fine_utterance - inizio_parola)
+```
+
+Cioè: il testo finale arriva tutto insieme alla chiusura della frase, quindi la
+**prima** parola di una frase lunga paga l'intera attesa. Misurato dal vivo su
+rumore di stanza: prima parola **8.722 ms**, ultima **402 ms**. È la
+dimostrazione numerica del §3.1 del documento (Whisper non è streaming) e la
+ragione per cui, in scena, serve l'allineamento sul copione.
+
+La GUI disegna questi ritardi su una striscia con le soglie percettive a
+1 s / 2 s / 3 s; il pannello "parola" mostra ritardo e confidenza (`p`) della
+parola selezionata.
+
+### Come leggere i numeri emotivi
+
+ItEM non è un classificatore: è una **similarità coseno** tra la parola e il
+prototipo di ciascuna emozione. Per questo il valore assoluto conta meno del
+*distacco* tra la prima e la seconda emozione:
+
+- `salienza` alta + `distacco` alto → la parola è davvero emotiva
+  (*paura* → paura 0,74; *gioia* → gioia 0,83)
+- `salienza` ~0,3 e `distacco` ~0,02 → rumore: la GUI la lascia quasi neutra
+  (*silenzio*, *freddo*, *tavolo*)
+
+Mostrare i due numeri insieme è la scelta onesta: dice quando **non** fidarsi.
+
+---
+
+## Architettura
+
+```
+microfono ──► RealtimeSTT (thread)
+                 ├── VAD Silero ONNX        "sta parlando / ha smesso"
+                 ├── anteprima (tiny)       on_realtime_transcription_update
+                 └── finale (tiny/small)    text()
+                        │
+                        │  emit(dict)  ← unico punto di uscita, thread-safe
+                        ▼
+                 coda asyncio ──► Analyzer (spaCy lemma+POS, ~3 ms/frase)
+                        │              └── Lexicon: ItEM + ANEW-It + SUBTLEX
+                        ├── WebSocket /ws  ──►  index.html (nessun framework)
+                        └── Router ──► OSC (UDP) / MIDI CC (thread dedicato)
+```
+
+| file | ruolo |
+|---|---|
+| `app/asr.py` | executor faster-whisper proprio: metriche di qualità + timing per parola + filtro |
+| `app/pipeline.py` | unico file che conosce RealtimeSTT; metriche di latenza; modalità demo |
+| `app/lexicons.py` | caricamento lessici, lemmatizzazione, fallback morfologico, aggregati |
+| `app/text.py` | sillabe e tessitura consonantica (calcolate, nessun download) |
+| `app/server.py` | FastAPI + WebSocket + arricchimento eventi |
+| `app/outbound.py` | segnali instradabili, rimappatura, uscita OSC e MIDI |
+| `app/console.py` | console di regia: avvio in thread, blocco di stato, chiusura con un tasto |
+| `app/static/` | GUI (un HTML, un CSS, un JS) |
+| `scripts/fetch_resources.py` | scarica e normalizza i lessici in TSV compatti |
+| `scripts/test_outbound.py` | autotest di rimappatura, codifica OSC e routing (nessun hardware) |
+| `scripts/make_pdf.py` | converte la guida in PDF A4 con copertina, indice, numeri di pagina e segnalibri |
+
+Per rigenerare il PDF dopo aver modificato la guida:
+
+```bash
+.venv/bin/python scripts/make_pdf.py docs/guida-applicazione.md
+```
+
+Nessuna dipendenza nuova: usa il `chromium` di sistema (motore di stampa) via
+DevTools. Ripiego automatico su `chromium --print-to-pdf` se `websockets` non
+c'è: stesso PDF, senza numeri di pagina e segnalibri.
+
+Il lemmatizzatore di spaCy per l'italiano è un *lookup* e sbaglia molti verbi
+("correvano" → "esscorreve"). Per questo c'è un secondo strato di ricostruzione
+morfologica per suffisso (`app/lexicons.py`, `INFINITIVE_RULES`): se il lemma di
+spaCy non è nel lessico, si prova la forma ricostruita. Se manca del tutto il
+modello spaCy, il programma funziona lo stesso (tokenizzatore banale, niente POS).
+
+---
+
+## Lessici
+
+Tutti offline, deterministici, caricati in ~0,4 s, nessuna GPU.
+
+| Risorsa | Cosa dà | Copertura | Licenza |
+|---|---|---|---|
+| [ItEM](https://github.com/Unipisa/ItEM) (Passaro & Lenci) | 8 emozioni di Plutchik per lemma | 29.999 lemmi | CC BY-NC-SA |
+| [ANEW-It](https://osf.io/eu7a3/) (Montefinese et al. 2014) | valenza, arousal, dominanza, concretezza, immaginabilità, familiarità | 1.121 parole | uso di ricerca |
+| [SUBTLEX-IT](https://osf.io/zg7sc) (Gimenes & New) | frequenza d'uso (zipf) per forma e per lemma | 505.101 forme | CC BY-SA |
+
+I file grezzi stanno in `data/raw/`, quelli normalizzati in `data/lexicons/`
+(entrambi fuori da git). Per aggiornarli: `python scripts/fetch_resources.py --force`.
+
+**Perché mancano valenza/arousal su molte parole**: ANEW-It copre ~1.100 parole
+scelte per esperimenti psicologici, non l'italiano intero. La GUI mostra `—`
+invece di inventare un valore. Per estendere: aggiungere righe a
+`data/lexicons/anew_it.tsv` (lemma, pos, valenza, arousal, dominanza,
+concretezza, immaginabilità, familiarità, colfis) o sostituire il file con un
+lessico più ampio — il loader non cambia.
+
+---
+
+## Instradamento OSC / MIDI
+
+Ogni numero che il prototipo calcola può uscire verso un altro software
+(Ableton, QLab, TouchDesigner, SuperCollider, Max…) senza toccare il codice:
+si apre **instradamento** in alto a destra e si clicca.
+
+![Il pannello instradamento, in modalità demo](docs/img/instradamento.png)
+
+### Come si usa
+
+1. `instradamento` → si apre il pannello con la lista dei **42 segnali** in tre
+gruppi: `frase`, `parola`, `motore`.
+2. Ogni riga ha il valore **live** a destra e due pastiglie: **OSC** e **MIDI**.
+   Un click accende quel canale, due click accendono **entrambi**.
+3. Acceso un canale, la riga mostra i suoi parametri.
+4. `↗` manda una prova subito: è il modo per capire se il ricevente è in ascolto
+   prima di andare in scena.
+
+La configurazione si salva da sola in `data/routing.json` e vale al riavvio.
+Verifica senza microfono né hardware:
+
+```bash
+.venv/bin/python scripts/test_outbound.py     # rimappatura + OSC + routing
+```
+
+### Cosa esce
+
+| | MIDI | OSC |
+|---|---|---|
+| messaggio | **Control Change** | messaggio con un `float32` |
+| destinazione | porta scelta in alto + **canale 1–16** e **CC 0–127** per riga | **indirizzo** per riga (default `/voce/<gruppo>/<nome>`) e **porta** (0 = quella globale) |
+| valore | rimappato sul range **1–127** | rimappato sul range **0–1** |
+| range di origine | il range della fonte, es. valenza 1–9, emozione 0–1, ritardo 0–9000 ms |
+
+Il range di origine e quello di destinazione sono entrambi modificabili per
+riga: se un parametro vuole 0–127 invece di 1–127, o se vuoi invertirlo (9→1),
+si cambiano i due numeri. Il valore è **tagliato** agli estremi, mai wrappato.
+Un segnale che vale `null` (es. valenza di una parola fuori da ANEW-It) **non
+viene spedito**: nessun valore inventato.
+
+### Frequenza e parziali
+
+I parziali arrivano molte volte al secondo. Ogni riga ha un `rate Hz` (default
+20) e il **finale di frase passa sempre**. La casella «manda anche i parziali»
+si può spegnere per lavorare solo sui valori definitivi: è la scelta giusta per
+comandare una luce che non deve tremare.
+
+### MIDI: cosa serve
+
+```bash
+uv pip install --python .venv/bin/python -e ".[io]"   # mido + python-rtmidi
+```
+
+Senza `mido`/`python-rtmidi` il programma parte lo stesso: OSC funziona, il
+selettore della porta MIDI dice «mido non installato» e nessun invio viene
+contato. Su Linux la porta può essere un dispositivo reale o una porta virtuale
+(`snd-virmidi`, `aconnect`).
+
+### Cosa non fa (ancora)
+
+- MIDI: solo CC, niente note, pitch-bend, NRPN o sysex.
+- OSC: solo un `float32` per messaggio, niente bundle, niente feedback in
+  ingresso.
+- Nessuna curva: la rimappatura è lineare.
+- I valori «parola» seguono l'ultima parola di contenuto della frase in corso,
+  non la parola cliccata nella trascrizione.
+
+---
+
+## Limiti noti (da leggere prima di usarlo in scena)
+
+1. **Il parziale non è un segnale affidabile.** Whisper non è streaming: il
+   testo si riscrive mentre parli (Local Agreement). Va bene per un sottotitolo,
+   non per comandare un'immagine che deve restare a schermo 2 s.
+2. **Il finale arriva a fine frase** (VAD), non alla parola. Per la parola
+   *sincronizzata* serve un allineamento forzato sul copione — il §4 del
+   documento di analisi. Qui non c'è: questo prototipo misura il canale libero.
+3. **Allucinazioni su silenzio/rumore.** Con `tiny` sono frequenti. Mitigazioni
+   presenti: VAD Silero, dedupe dei parziali, filtro a cinque segnali (§Filtro).
+   Mancano: plausibilità rispetto al copione (l'unico filtro davvero robusto).
+4. **Copertura lessicale parziale.** Le parole di contenuto sono coperte bene;
+   articoli, preposizioni, congiunzioni no — ed è voluto.
+5. **I timestamp a livello di parola ci sono, ma arrivano tutti insieme**:
+   servono a misurare il ritardo, non a ridurlo. Per ridurlo serve un motore
+   streaming (sherpa-onnx) o l'allineamento forzato sul copione.
+6. **La GUI non è una console di regia.** L'instradamento OSC/MIDI ora si
+   configura a caldo (§Instradamento), ma soglie del filtro, pesi e ritardi
+   restano nel codice.
+
+---
+
+## Prossimi passi (in ordine di rapporto valore/costo)
+
+1. **Tarare il filtro sulla tua voce** (domani): una lettura, poi guardare `lp`
+   delle frasi accettate e degli scarti; scegliere preset o soglie.
+2. **`--model small`**: costo ~3×, qualità molto più alta, latenza ancora sotto
+   il secondo. Da confrontare con `tiny` sulla stessa lettura.
+3. **Protocollo di misura**: N frasi lette, WER/CER e distribuzione dei ritardi
+   per modello, salvati in CSV. Senza questo, ogni scelta resta un'impressione.
+4. **Allineamento sul copione** (canale A/B del documento): wav2vec2/CTC
+   italiano, posizione nel testo ±150-300 ms. È il punto di non ritorno.
+5. **Registrazione dei log** (cosa ha sentito / cosa ha mostrato) per la
+   rifinitura in prova e per lo "strato 4" (lo scarto).
+
+---
+
+## Riferimenti
+
+- Guida divulgativa (idee, componenti, uso teatrale) — [`docs/guida-applicazione.md`](docs/guida-applicazione.md)
+  · versione PDF da condividere: [`docs/guida-applicazione.pdf`](docs/guida-applicazione.pdf)
+- RealtimeSTT — <https://github.com/KoljaB/RealtimeSTT>
+- faster-whisper (CTranslate2) — <https://github.com/SYSTRAN/faster-whisper>
+- Analisi tecnica e drammaturgica del progetto — [`docs/analisi-voce-in-scena.md`](docs/analisi-voce-in-scena.md)
