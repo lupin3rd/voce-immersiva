@@ -202,3 +202,26 @@ def test_resolve_device_by_key() -> None:
     assert resolve_device(pa, device_key("Scarlett 2i2 USB", "PulseAudio")) == 2
     assert resolve_device(pa, device_key("Microfono interno", "ALSA")) == 1
     assert resolve_device(pa, "ALSA|inesistente") is None
+
+
+def test_virtual_alsa_plugins_not_recommended_under_pipewire(monkeypatch) -> None:
+    import app.audio_devices as ad
+
+    monkeypatch.setattr(ad, "pipewire_active", lambda: True)
+    devices = [
+        {"index": 0, "name": "sysdefault", "maxInputChannels": 32,
+         "defaultSampleRate": 48000.0, "hostApi": 0},
+        {"index": 1, "name": "lavrate", "maxInputChannels": 128,
+         "defaultSampleRate": 44100.0, "hostApi": 0},
+        {"index": 2, "name": "pulse", "maxInputChannels": 32,
+         "defaultSampleRate": 44100.0, "hostApi": 0},
+        {"index": 3, "name": "default", "maxInputChannels": 32,
+         "defaultSampleRate": 44100.0, "hostApi": 0},
+    ]
+    out = ad.list_input_devices(FakePyAudio(devices, default_index=3))
+    # i consigliati stanno in cima
+    assert [d.name for d in out[:2]] == ["pulse", "default"]
+    sysdef = next(d for d in out if d.name == "sysdefault")
+    assert sysdef.recommended is False
+    assert "virtuale" in sysdef.note
+    assert next(d for d in out if d.name == "pulse").recommended is True

@@ -106,6 +106,18 @@ def list_input_devices(pyaudio_module=None) -> list[InputDevice]:
                 host_name = ""
             name = str(info.get("name") or f"dispositivo {index}")
             raw_hw = "hw:" in name
+            base = name.split(":")[0].strip().lower()
+            virtual = host_name == "ALSA" and (raw_hw or base in _VIRTUAL_ALSA)
+            if pipewire and virtual:
+                recommended = False
+                note = (
+                    "accesso diretto ALSA: sotto PipeWire può essere occupato o muto"
+                    if raw_hw
+                    else "plugin ALSA virtuale: sotto PipeWire spesso senza segnale"
+                )
+            else:
+                recommended = True
+                note = ""
             devices.append(
                 InputDevice(
                     index=index,
@@ -116,14 +128,12 @@ def list_input_devices(pyaudio_module=None) -> list[InputDevice]:
                     host_api_name=host_name,
                     default=index == default_index,
                     key=device_key(name, host_name),
-                    recommended=not (raw_hw and pipewire),
-                    note=(
-                        "accesso diretto ALSA: sotto PipeWire può essere occupato"
-                        if raw_hw and pipewire
-                        else ""
-                    ),
+                    recommended=recommended,
+                    note=note,
                 )
             )
+        # i dispositivi consigliati (default/pulse) in cima alla lista della GUI
+        devices.sort(key=lambda d: (not d.recommended, d.index))
         return devices
     finally:
         pa.terminate()
@@ -183,6 +193,12 @@ class Probe:
             "attempts": [a.as_dict() for a in self.attempts],
         }
 
+
+_VIRTUAL_ALSA = {
+    "sysdefault", "lavrate", "samplerate", "speexrate", "speex",
+    "upmix", "vdownmix", "dmix", "dsnoop", "null", "jack", "oss",
+    "a52", "iec958", "hdmi", "modem", "phoneline",
+}
 
 PROBE_CHUNK = 1024
 

@@ -49,6 +49,9 @@ class AudioCapture:
         self._trim_db = 0.0
         self.state = "stopped"  # stopped | opening | running | error
         self.error: str | None = None
+        self.device: str | None = None
+        self.device_index: int | None = None
+        self.device_name: str | None = None
         self.rate = 0
         self.channels = 0
         self.level = 0.0
@@ -77,6 +80,9 @@ class AudioCapture:
                 "peak_dbfs": dbfs(self.peak),
                 "rate": self.rate,
                 "channels": self.channels,
+                "device": self.device,
+                "device_index": self.device_index,
+                "device_name": self.device_name,
                 "trim_db": self._trim_db,
             }
 
@@ -129,11 +135,19 @@ class AudioCapture:
         lo stereo (downmix) e si scartano le combinazioni mute.
         """
         index = None
+        info = None
         if device:
             index = resolve_device(pa, device)
             if index is None:
                 raise RuntimeError(f"dispositivo non trovato: {device}")
-        info = pa.get_device_info_by_index(index) if index is not None else None
+            info = pa.get_device_info_by_index(index)
+        else:
+            try:
+                info = pa.get_default_input_device_info()
+            except Exception:
+                info = None
+        report_index = int(info["index"]) if info and info.get("index") is not None else index
+        report_name = str(info.get("name") or "") if info else ""
         max_channels = max(1, int(info.get("maxInputChannels") or 0)) if info else 1
         default_rate = int(info.get("defaultSampleRate") or 48000) if info else 48000
 
@@ -169,7 +183,7 @@ class AudioCapture:
                                 other.close()
                             except Exception:
                                 pass
-                        return stream, rate, channels
+                        return stream, rate, channels, report_index, report_name
                     opened.append((rms, stream, rate, channels))
                 except Exception as exc:  # combinazione non supportata
                     errors.append(f"{rate}Hz/{channels}ch: {type(exc).__name__}: {exc}")
@@ -188,23 +202,30 @@ class AudioCapture:
                     other.close()
                 except Exception:
                     pass
-            return stream, rate, channels
+            return stream, rate, channels, report_index, report_name
         raise RuntimeError("; ".join(errors[:4]) or "nessuna combinazione apribile")
 
-    def _run(self, device: int | None, stop_event: threading.Event) -> None:
-        import numpy as np
-
+    def _run(self, device: str | None, stop_event: threading.Event) -> None:
         module = self._pa()
         pa = None
         stream = None
         try:
             pa = module.PyAudio()
-            stream, rate, channels = self._open(pa, module, device)
+            stream, rate, channels, device_index, device_name = self._open(pa, module, device)
             with self._lock:
                 self.rate, self.channels = rate, channels
+                self.device = device
+                self.device_index = device_index
+                self.device_name = device_name
                 self.state = "running"
             self._ready.set()
-            log.info("cattura: dispositivo %s a %s Hz, %sch", device, rate, channels)
+            log.info(
+                "cattura: %s (indice %s) a %s Hz, %sch",
+                device_name or device or "predefinito",
+                device_index,
+                rate,
+                channels,
+            )
 
             while not stop_event.is_set():
                 data = stream.read(CHUNK, exception_on_overflow=False)

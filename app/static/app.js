@@ -933,8 +933,9 @@ function renderLevel(status) {
     el.levelInfo.textContent = "errore";
     el.audioStatus.textContent = `cattura: ${status.error || "errore"}`;
   } else {
+    const who = status.device_name || status.device || "predefinito";
     el.levelInfo.textContent =
-      `${status.rate || "—"} Hz · ${status.channels || "—"}ch · ${status.state}`;
+      `${who} · ${status.rate || "—"} Hz · ${status.channels || "—"}ch · ${status.state}`;
   }
 }
 
