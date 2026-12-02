@@ -21,3 +21,6 @@ models/
 
 # archivi pronti per la distribuzione
 release/
+
+# PDF generati dalla documentazione
+docs/*.pdf
