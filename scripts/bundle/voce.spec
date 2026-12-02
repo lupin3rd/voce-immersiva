@@ -5,9 +5,9 @@ Perché onedir e non onefile: il bundle pesa centinaia di MB (spaCy, onnxruntime
 ctranslate2, modello whisper); ``onefile`` li riestrae in una cartella temporanea
 a ogni avvio, con secondi di attesa e spazio doppio.
 
-Perché è torch-free: ``pathex`` mette ``scripts/torch_stub`` davanti al torch
-installato, così l'analisi importa lo stub (multiprocessing + cuda.is_available)
-e non raccoglie 764 MB di framework.
+Perché è leggero: ``pathex`` mette gli stub in ``scripts/`` davanti ai pacchetti
+installati, così l'analisi importa gli stub invece di torch (764 MB) e PyAV
+(126 MB), che l'app non usa (ASR su array numpy, VAD su ONNX).
 """
 
 from pathlib import Path
@@ -21,7 +21,8 @@ from PyInstaller.utils.hooks import (
 
 SPEC_DIR = Path(SPECPATH).resolve()
 ROOT = SPEC_DIR.parent.parent
-STUB = ROOT / "scripts" / "torch_stub"
+STUB_TORCH = ROOT / "scripts" / "torch_stub"
+STUB_AV = ROOT / "scripts" / "av_stub"
 
 # ---------------------------------------------------------------- risorse fisse
 datas = [
@@ -83,7 +84,7 @@ datas += collect_data_files("silero_vad", includes=["data/*.onnx"])
 
 a = Analysis(  # noqa: F821 - fornito da PyInstaller
     [str(SPEC_DIR / "entry.py")],
-    pathex=[str(ROOT), str(STUB)],
+    pathex=[str(ROOT), str(STUB_TORCH), str(STUB_AV)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -98,7 +99,16 @@ a = Analysis(  # noqa: F821 - fornito da PyInstaller
         "datasets",
         "matplotlib",
         "pandas",
+        # uvicorn usa uvloop solo se c'è; con il loop asyncio si risparmiano 16 MB
+        "uvloop",
+        # zavorra stdlib che non serve a runtime
         "tkinter",
+        "test",
+        "idlelib",
+        "lib2to3",
+        "ensurepip",
+        "pip",
+        "pydoc_data",
         "pytest",
     ],
     noarchive=False,

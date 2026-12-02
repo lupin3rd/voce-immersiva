@@ -7,6 +7,8 @@ import threading
 import webbrowser
 from pathlib import Path
 
+from . import __version__
+
 
 def list_devices() -> int:
     from .audio_devices import list_input_devices
@@ -60,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="voce",
         description="Trascrizione italiana in tempo reale con profilo lessicale delle parole.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--model", default="tiny", help="modello finale faster-whisper (default: tiny)")
     parser.add_argument("--realtime-model", default="tiny", help="modello per l'anteprima in tempo reale")
     parser.add_argument("--language", default="it", help="codice lingua (default: it)")

@@ -466,8 +466,9 @@ python scripts\bundle\build.py --zip   # -> dist\voce-windows-x86_64.zip
 ```
 
 Dentro ci sono Python, dipendenze native, lessici, modello spaCy e modello
-whisper `tiny`: il primo avvio è offline. Peso non compresso **~745 MB**
-(senza torch, che qui è uno stub di 8 KB).
+whisper `tiny`: il primo avvio è offline. Peso non compresso **~626 MB**
+(senza torch e PyAV, sostituiti da stub: ~890 MB risparmiati). Con
+`--no-model` il bundle scende di altri 75 MB e scarica whisper al primo avvio.
 
 Su Windows il pacchetto portable porta i dati in `dati\` accanto all'exe
 (instradamento e log), non in `%LOCALAPPDATA%`: la cartella è trasferibile.

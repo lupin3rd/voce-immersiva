@@ -1,7 +1,8 @@
 # Bundle Linux/Windows
 
 Costruisce un pacchetto **onedir** autoconsistente (Python, dipendenze, lessici,
-modello whisper `tiny`, modello spaCy) **senza torch**.
+modello whisper `tiny`, modello spaCy) **senza torch e senza PyAV**: entrambi
+sono sostituiti da stub in `scripts/torch_stub` e `scripts/av_stub`.
 
 ## Decisione: portable, non installer (Windows)
 
@@ -84,14 +85,31 @@ installazione.
 | voce | peso |
 |---|---|
 | `spacy` + `it_core_news_sm` | ~131 MB |
-| `models/tiny` (whisper incluso) | 75 MB |
-| `scipy` | ~43 MB |
+| `models/tiny` (whisper incluso; omissibile con `--no-model`) | 75 MB |
+| `ctranslate2` + libs | ~85 MB |
+| `scipy` + libs | ~73 MB |
 | `onnxruntime` | ~35 MB |
-| `numpy` | ~14 MB |
+| `blis` (spaCy) | 39 MB |
+| `libpython` | 32 MB |
+| `numpy` + libs | ~37 MB |
+| `thinc`, `tokenizers`, `hf_xet`, altri | ~50 MB |
 | `data/lexicons` | 5 MB |
-| torch | **8 KB** (stub) |
+| torch, PyAV, uvloop | **stub / esclusi** (≈890 MB risparmiati) |
 
-Totale `dist/voce`: **~745 MB** (contro ~1,4 GB con torch).
+Totale `dist/voce`: **~626 MB** (era ~1,4 GB con torch; ~767 MB prima di
+togliere PyAV). Senza modello (`--no-model`) scende di altri 75 MB.
+
+## Comandi
+
+```bash
+./scripts/bundle/build.sh                 # bundle onedir
+./scripts/bundle/build.sh --zip           # + archivio e SHA256SUMS.txt
+./scripts/bundle/build.sh --no-model      # senza whisper tiny (primo avvio online)
+./scripts/bundle/build.sh --refresh-data  # riscarica lessici e modello
+```
+
+`--zip` crea in `dist/`: `voce-linux-x86_64.tar.xz` (o `.zip` su Windows) e
+`SHA256SUMS.txt`. La versione dell'app è `voce --version`.
 
 ## Verifica rapida
 

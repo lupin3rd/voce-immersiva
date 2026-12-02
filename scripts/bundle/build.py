@@ -8,7 +8,7 @@ Fa quello che fanno a mano i due script di piattaforma:
    dichiarano, ma qui non serve: l'ASR è faster-whisper, il VAD è ONNX);
 3. compila/installa PyAudio contro PortAudio (su Linux) o usa la wheel (Windows);
 4. scarica lessici e modello whisper ``tiny`` dentro ``models/``;
-5. esegue PyInstaller con lo stub di torch in ``PYTHONPATH``.
+5. esegue PyInstaller con gli stub (torch, PyAV) in ``PYTHONPATH``.
 
 Su Linux va invocato tramite ``scripts/bundle/build.sh``, che prepara
 PortAudio; su Windows si lancia direttamente.
@@ -17,6 +17,7 @@ PortAudio; su Windows si lancia direttamente.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -204,6 +205,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="riscarica lessici e modello whisper anche se già presenti",
     )
+    parser.add_argument(
+        "--no-model",
+        action="store_true",
+        help="non includere il modello whisper (lo scarica al primo avvio): bundle più piccolo",
+    )
     return parser.parse_args(argv)
 
 
@@ -229,17 +235,23 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("== lessici (ItEM, ANEW-It, SUBTLEX-IT)")
         run([str(python), "scripts/fetch_resources.py"], env=env)
-    print("== modello whisper tiny incluso nel bundle")
-    model_args = [str(python), "scripts/bundle/fetch_models.py"]
-    if args.refresh_data:
-        model_args.append("--force")
-    run(model_args, env=env)
+    if args.no_model:
+        shutil.rmtree(ROOT / "models", ignore_errors=True)
+        print("== modello whisper NON incluso: verrà scaricato al primo avvio")
+    else:
+        print("== modello whisper tiny incluso nel bundle")
+        model_args = [str(python), "scripts/bundle/fetch_models.py"]
+        if args.refresh_data:
+            model_args.append("--force")
+        run(model_args, env=env)
 
     # Lo stub deve venire PRIMA di site-packages: l'hook di PyInstaller non deve
     # vedere il torch eventualmente installato nel venv.
     build_env = env.copy()
-    stub = str(ROOT / "scripts" / "torch_stub")
-    build_env["PYTHONPATH"] = stub + (
+    stubs = os.pathsep.join(
+        [str(ROOT / "scripts" / "torch_stub"), str(ROOT / "scripts" / "av_stub")]
+    )
+    build_env["PYTHONPATH"] = stubs + (
         os.pathsep + build_env["PYTHONPATH"] if build_env.get("PYTHONPATH") else ""
     )
 
@@ -266,7 +278,12 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\nfatto: {exe}")
     if args.zip:
-        package(dist)
+        archive = package(dist)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        sums = archive.parent / "SHA256SUMS.txt"
+        sums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+        print(f"sha256: {digest}")
+        print(f"checksum: {sums}")
     return 0
 
 
