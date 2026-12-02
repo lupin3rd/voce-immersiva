@@ -299,6 +299,27 @@ class Pipeline:
             self.capture = self._capture_factory(recorder.feed_audio)
             self.capture.set_trim_db(self.config.trim_db)
             started = self.capture.start(self.config.input_device)
+            if not started and self.config.input_device is not None:
+                # il dispositivo salvato non c'è più (scheda scollegata): meglio
+                # partire dal predefinito che restare in errore
+                failed = self.config.input_device
+                status = self.capture.status()
+                log.warning(
+                    "dispositivo salvato non disponibile (%s: %s); uso il predefinito",
+                    failed,
+                    status.get("error"),
+                )
+                self._emit(
+                    {
+                        "type": "warning",
+                        "message": (
+                            f"dispositivo non disponibile ({failed}): uso il predefinito. "
+                            "Scegline un altro nel pannello audio."
+                        ),
+                    }
+                )
+                self.config.input_device = None
+                started = self.capture.start(None)
             self.ready = True
             if started:
                 self._set_state("listening")

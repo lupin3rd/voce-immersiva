@@ -31,9 +31,10 @@ class FakeRecorder:
 
 
 class FakeCapture:
-    def __init__(self, feed) -> None:
+    def __init__(self, feed, ok_devices=None) -> None:
         self.feed = feed
-        self.starts: list[int | None] = []
+        self.ok_devices = ok_devices  # None = accetta tutto
+        self.starts: list = []
         self.stops = 0
         self.trim_db = 0.0
         self.state = "running"
@@ -45,8 +46,10 @@ class FakeCapture:
 
     def start(self, device, timeout: float = 4.0) -> bool:
         self.starts.append(device)
-        self.state = "running"
-        return True
+        ok = self.ok_devices is None or device in self.ok_devices
+        self.state = "running" if ok else "error"
+        self.error = None if ok else f"dispositivo non trovato: {device}"
+        return ok
 
     def stop(self, timeout: float = 2.0) -> None:
         self.stops += 1
@@ -74,7 +77,9 @@ def wait_until(predicate, timeout: float = 3.0) -> None:
     raise AssertionError("condizione non raggiunta entro il timeout")
 
 
-def make_pipeline(monkeypatch, recorders: list[FakeRecorder]) -> tuple[Pipeline, list[FakeCapture]]:
+def make_pipeline(
+    monkeypatch, recorders: list[FakeRecorder], ok_devices=None
+) -> tuple[Pipeline, list[FakeCapture]]:
     def fake_build(self):
         recorder = FakeRecorder()
         recorders.append(recorder)
@@ -84,7 +89,7 @@ def make_pipeline(monkeypatch, recorders: list[FakeRecorder]) -> tuple[Pipeline,
     captures: list[FakeCapture] = []
 
     def factory(feed):
-        capture = FakeCapture(feed)
+        capture = FakeCapture(feed, ok_devices=ok_devices)
         captures.append(capture)
         return capture
 
@@ -114,6 +119,23 @@ def test_start_opens_capture_and_restart_keeps_recorder(monkeypatch) -> None:
     pipeline.stop()
     wait_until(lambda: not pipeline.ready)
     assert captures[0].stops >= 1
+
+
+def test_missing_saved_device_falls_back_to_default(monkeypatch) -> None:
+    recorders: list[FakeRecorder] = []
+    pipeline, captures = make_pipeline(monkeypatch, recorders, ok_devices={None})
+    events: list[dict] = []
+    pipeline.emit = events.append
+    pipeline.config.input_device = "ALSA|Scarlett 2i2 USB"
+
+    pipeline.start()
+    wait_until(lambda: pipeline.state == "listening")
+
+    # prova il salvato, poi ripiega sul predefinito
+    assert captures[0].starts == ["ALSA|Scarlett 2i2 USB", None]
+    assert pipeline.config.input_device is None
+    assert any(event.get("type") == "warning" for event in events)
+    pipeline.stop()
 
 
 def test_restart_before_ready_only_updates_config(monkeypatch) -> None:

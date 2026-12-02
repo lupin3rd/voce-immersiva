@@ -482,6 +482,9 @@ function connect() {
         state.latencies = [];
         drawSpark();
         break;
+      case "warning":
+        if (el.audioStatus) el.audioStatus.textContent = `⚠ ${msg.message}`;
+        break;
       case "error":
         setState("error");
         console.error(msg.message);
