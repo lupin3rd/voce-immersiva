@@ -22,5 +22,6 @@ models/
 # archivi pronti per la distribuzione
 release/
 
-# PDF generati dalla documentazione
+# PDF generati dalla documentazione (la guida e' versionata: si condivide)
 docs/*.pdf
+!docs/guida-applicazione.pdf

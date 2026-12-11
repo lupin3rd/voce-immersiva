@@ -67,8 +67,10 @@ richiesto: serve a vedere il sistema girare, non a fare teatro.
 
 ```bash
 ./scripts/setup.sh          # venv, torch CPU, RealtimeSTT, spaCy, lessici, whisper tiny+small
-.venv/bin/voce --demo       # GUI con trascrizione simulata (nessun microfono)
-.venv/bin/voce              # microfono vero, tiny su CPU
+./start.sh --demo           # GUI con trascrizione simulata (nessun microfono)
+./start.sh                  # microfono vero, tiny su CPU — accetta gli stessi flag di `voce`
+./start.sh --mode reattivo  # niente analisi: una parola riconosciuta = un evento (minimo ritardo)
+.venv/bin/voce --demo       # equivalente, senza lo script di avvio
 .venv/bin/voce --model small                     # a bordo, offline
 .venv/bin/voce --model small --realtime-model tiny  # qualita' sul finale, anteprima veloce
 .venv/bin/voce --list-models                     # cosa e' a bordo, cosa si scarica
@@ -421,6 +423,21 @@ si cambiano i due numeri. Il valore è **tagliato** agli estremi, mai wrappato.
 Un segnale che vale `null` (es. valenza di una parola fuori da ANEW-It) **non
 viene spedito**: nessun valore inventato.
 
+### Cosa è uscito davvero (monitor)
+
+Accendere un canale dice che *dovrebbe* partire; il nastro **uscita · cosa
+stiamo mandando**, in cima al drawer, dice che cosa è partito. Ogni riga è un
+messaggio che il thread di uscita ha spedito: ora con i millisecondi,
+indirizzo OSC e valore inviato, oppure canale/CC/valore MIDI, note on/off degli
+accordi, ed errori (porta chiusa, host irraggiungibile — una volta sola, non a
+ogni messaggio). In testa ci sono i totali, i messaggi al secondo e i due
+pulsanti **pausa** (ferma il nastro, non la coda) e **pulisci**.
+
+Il nastro è la prova che serve in scena: se un cavo MIDI è staccato o
+l'indirizzo OSC non arriva, lo si vede qui prima di incolpare il ricevente.
+Si legge da `GET /api/routing/log?since=N` (la GUI chiede solo le righe nuove),
+con gli stessi `totals` e `backends` dello snapshot.
+
 ### Accordi per emozione (MIDI)
 
 Un CC segue un numero, un accordo è un **evento**: quando la sensazione
@@ -551,6 +568,70 @@ contato. Su Linux la porta può essere un dispositivo reale o una porta virtuale
 
 ---
 
+## Due modalità: `analisi` e `reattivo`
+
+Il percorso descritto fin qui è `analisi`: il parziale viene analizzato (spaCy +
+lessici), la frase si chiude col silenzio, poi si calcolano i segnali. È preciso
+ma **paga l'attesa della fine frase**: su questa macchina il finale arriva
+**1,2–3,3 s** dopo l'ultima parola (con `small`), mentre il primo parziale è a
+**340–700 ms**.
+
+In scena a volte non serve sapere *quanto* è arrabbiato: serve sapere *che ha
+detto «rabbia»*. La modalità `reattivo` fa solo quello:
+
+| | `analisi` | `reattivo` |
+|---|---|---|
+| cosa decide l'uscita | lessici, segnali, frase chiusa | tabella di parole sul parziale |
+| quando parte l'evento | al finale (1–3 s) | **appena la parola compare** (≈ parziale + 1 ms) |
+| costo per parziale | spaCy + lessici (30–60 ms) | confronto di stringhe (µs) |
+| segnali nei 42 canali | sì | no (il pannello sparisce) |
+| accordi «per emozione» della frase | sì | no |
+| trascrizione a schermo | con colori e numeri | testo semplice |
+
+Si sceglie dai due pulsanti in cima al drawer (**analisi** / **reattivo**),
+oppure all'avvio:
+
+```bash
+./start.sh --mode reattivo      # oppure: .venv/bin/voce --mode reattivo
+```
+
+La scelta vive in `settings.json` e vale al riavvio; il cambio dalla GUI è a
+caldo (nessun modello ricaricato, nessun microfono riaperto).
+
+### Regole parola → evento
+
+Il pannello «modalità · parola → evento» contiene la tabella: ogni riga è una
+riga compressa `parole → azione`, si apre per modificarla. Di partenza ci sono
+le **otto emozioni** del documento, con le varianti che il riconoscimento in
+tempo reale confonde più spesso:
+
+```json
+{
+  "words": ["rabbia", "arrabbiato", "arrabbiata", "incazzato"],
+  "action": { "kind": "notes", "notes": [37, 44, 50, 53], "channel": 3,
+              "velocity": 100, "duration_ms": 900 },
+  "cooldown_ms": 600,
+  "retrigger": false
+}
+```
+
+- `words`: parole **o frasi** intere, confrontate su testo normalizzato
+  (minuscolo, senza accenti né punteggiatura).
+- `action.kind`: `notes` (accordo/nota) oppure `cc` (canale + CC + valore).
+- `retrigger`: di norma una regola parte **una volta per frase**; attivandolo
+  riparte se la parola ricompare in una posizione nuova, non prima di
+  `cooldown_ms`.
+- `↗` su una riga manda l'azione subito, senza dire niente: si prova il synth.
+- Il nastro «uscita» mostra le righe `TRG` accanto a `OSC`/`CC`/`NOTE`: quello
+  che parte davvero, con il ritardo (`+N ms`) misurato dall'attacco della voce.
+
+Le regole stanno in `triggers.json` nella cartella dati utente (accanto a
+`routing.json`); `VOCE_TRIGGERS` punta altrove, utile per provare due
+configurazioni senza toccare quella dello spettacolo. In `analisi` le regole
+restano attive (sono gratuite): si possono usare insieme ai segnali.
+
+---
+
 ## Limiti noti (da leggere prima di usarlo in scena)
 
 1. **Il parziale non è un segnale affidabile.** Whisper non è streaming: il
@@ -628,8 +709,8 @@ La logica pura (giudizio del filtro, lessici, fonologia, OSC, ciclo di vita del
 recorder) è coperta da test che **non richiedono microfono né modello**:
 
 ```bash
-.venv/bin/python -m pytest      # ~70 test, un secondo
-.venv/bin/python -m ruff check app tests
+.venv/bin/python -m pytest      # ~230 test, ~40 s (il grosso e' l'avvio dell'app nei test HTTP)
+.venv/bin/python -m ruff check app tests scripts
 ```
 
 Per questo `app/asr.py` importa `RealtimeSTT` solo dentro `transcribe()` (i tipi
@@ -647,3 +728,16 @@ leggere (`numpy`, `pytest`, `fastapi`, `httpx`); i test HTTP si auto-saltano se
 - RealtimeSTT — <https://github.com/KoljaB/RealtimeSTT>
 - faster-whisper (CTranslate2) — <https://github.com/SYSTRAN/faster-whisper>
 - Analisi tecnica e drammaturgica del progetto — [`docs/analisi-voce-in-scena.md`](docs/analisi-voce-in-scena.md)
+
+---
+
+## Licenza
+
+Il codice è distribuito con **GNU General Public License v3.0** (vedi
+[`LICENSE`](LICENSE)): si può usare, studiare, modificare e ridistribuire, ma le
+opere derivate restano GPL.
+
+La licenza copre **il codice**, non le risorse che si scaricano con
+`scripts/fetch_resources.py`: lessici e modelli hanno licenze proprie (SUBTLEX-IT
+è **CC BY-NC-SA**, quindi non commerciale; ItEM e ANEW-It non dichiarano una
+licenza) — la tabella nella sezione «Lessici e modelli» lo dice riga per riga.
