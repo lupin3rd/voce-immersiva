@@ -7,7 +7,8 @@ Fa quello che fanno a mano i due script di piattaforma:
 2. installa le dipendenze runtime **senza torch** (RealtimeSTT e silero-vad lo
    dichiarano, ma qui non serve: l'ASR è faster-whisper, il VAD è ONNX);
 3. compila/installa PyAudio contro PortAudio (su Linux) o usa la wheel (Windows);
-4. scarica lessici e modello whisper ``tiny`` dentro ``models/``;
+4. scarica lessici e modelli whisper (default: ``tiny`` e ``small``) dentro
+   ``models/``;
 5. esegue PyInstaller con gli stub (torch, PyAV) in ``PYTHONPATH``.
 
 Su Linux va invocato tramite ``scripts/bundle/build.sh``, che prepara
@@ -139,7 +140,7 @@ def ensure_spacy_model(python: Path, env: dict[str, str]) -> None:
     uv("pip", "install", "--python", str(python), SPACY_MODEL, env=env)
 
 
-def write_portable_files(dist: Path) -> None:
+def write_portable_files(dist: Path, models: tuple[str, ...] | list[str] = ("tiny", "small")) -> None:
     """Rende il bundle Windows una versione *portable* a doppio clic.
 
     - ``portable``: marcatore che sposta i dati in ``dati/`` accanto all'exe,
@@ -152,7 +153,8 @@ def write_portable_files(dist: Path) -> None:
         "rem voce immersiva - avvio senza finestra console (GUI nel browser)\r\n"
         'start "" "%~dp0vocew.exe" %*\r\n'
     )
-    readme = """voce immersiva - versione portable
+    included = ", ".join(models) if models else "nessuno"
+    readme = f"""voce immersiva - versione portable
 ==================================
 
 1. Doppio clic su "Avvia voce.bat".
@@ -176,8 +178,14 @@ Se attacchi una scheda USB dopo l'avvio, premi "aggiorna".
 
 Modelli
 -------
-La trascrizione usa il modello whisper incluso (tiny). Per usarne uno
-piu' preciso: voce.exe --model small (lo scarica al primo avvio).
+I modelli whisper inclusi sono: {included}. Funzionano senza rete.
+  tiny   velocissimo, italiano approssimativo (default)
+  small  piu' preciso, circa 3 volte piu' lento
+Scegli il modello finale con: voce.exe --model small
+L'anteprima mentre parli resta su tiny: voce.exe --model small --realtime-model tiny
+Elenca quello che hai a bordo con: voce.exe --list-models
+Modelli piu' grandi (medium, large-v3, large-v3-turbo) non sono inclusi:
+si scaricano da Hugging Face al primo avvio con lo stesso --model.
 """
     (dist / "portable").write_text("", encoding="utf-8")
     (dist / "Avvia voce.bat").write_text(launcher, encoding="ascii", newline="")
@@ -208,12 +216,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-model",
         action="store_true",
-        help="non includere il modello whisper (lo scarica al primo avvio): bundle più piccolo",
+        help="non includere i modelli whisper (li scarica al primo avvio): bundle più piccolo",
+    )
+    parser.add_argument(
+        "--models",
+        default="tiny,small",
+        metavar="LISTA",
+        help=(
+            "modelli whisper da includere, separati da virgola "
+            "(default: tiny,small; ignorato con --no-model)"
+        ),
     )
     return parser.parse_args(argv)
 
 
 LEXICON_FILES = ("item_it.tsv", "anew_it.tsv", "subtlex_it.tsv.gz")
+
+
+def fetch_models_names(spec: str) -> list[str]:
+    """Stessa normalizzazione di fetch_models.parse_models (virgole e spazi)."""
+    return [name.strip() for name in spec.split(",") if name.strip()]
 
 
 def lexicons_present() -> bool:
@@ -237,10 +259,12 @@ def main(argv: list[str] | None = None) -> int:
         run([str(python), "scripts/fetch_resources.py"], env=env)
     if args.no_model:
         shutil.rmtree(ROOT / "models", ignore_errors=True)
-        print("== modello whisper NON incluso: verrà scaricato al primo avvio")
+        print("== modelli whisper NON inclusi: verranno scaricati al primo avvio")
     else:
-        print("== modello whisper tiny incluso nel bundle")
-        model_args = [str(python), "scripts/bundle/fetch_models.py"]
+        print(f"== modelli whisper inclusi nel bundle: {args.models}")
+        model_args = [
+            str(python), "scripts/bundle/fetch_models.py", "--models", args.models,
+        ]
         if args.refresh_data:
             model_args.append("--force")
         run(model_args, env=env)
@@ -273,7 +297,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if IS_WIN:
-        write_portable_files(dist)
+        models = () if args.no_model else tuple(fetch_models_names(args.models))
+        write_portable_files(dist, models)
         print(f"portable: {dist / 'Avvia voce.bat'}")
 
     print(f"\nfatto: {exe}")

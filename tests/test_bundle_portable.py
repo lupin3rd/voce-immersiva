@@ -44,3 +44,20 @@ def test_launcher_starts_windowed_exe_from_its_folder(tmp_path: Path) -> None:
     launcher = (tmp_path / "Avvia voce.bat").read_text(encoding="ascii")
     assert "%~dp0vocew.exe" in launcher
     assert launcher.lstrip().startswith("@echo off")
+
+
+def test_readme_lists_the_models_actually_included(tmp_path: Path) -> None:
+    build = _load_build()
+    build.write_portable_files(tmp_path, ("tiny", "small"))
+
+    text = (tmp_path / "LEGGIMI.txt").read_bytes().decode("ascii")
+    assert "tiny, small" in text
+    assert "--model small" in text
+    assert "--list-models" in text
+    assert "3 volte piu' lento" in text
+
+
+def test_default_models_are_tiny_and_small() -> None:
+    build = _load_build()
+    assert build.parse_args([]).models == "tiny,small"
+    assert build.fetch_models_names("tiny, small ,") == ["tiny", "small"]

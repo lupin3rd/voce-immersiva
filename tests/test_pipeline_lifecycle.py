@@ -166,3 +166,42 @@ def test_stop_during_model_load_shuts_recorder_down(monkeypatch) -> None:
     wait_until(lambda: len(recorders) == 1)
     wait_until(lambda: recorders[0].shutdown_called.is_set())
     assert pipeline.ready is False
+
+
+def test_restart_model_rebuilds_recorder_and_executor(monkeypatch) -> None:
+    """Cambio modello = nuovo recognizer: il vecchio non si può riusare."""
+    recorders: list[FakeRecorder] = []
+    pipeline, captures = make_pipeline(monkeypatch, recorders)
+    pipeline._executor = object()  # modello vecchio, caldo
+
+    pipeline.start()
+    wait_until(lambda: pipeline.state == "listening")
+
+    pipeline.restart_model("small", "tiny")
+    wait_until(lambda: len(recorders) == 2)
+    wait_until(lambda: pipeline.state == "listening" and pipeline.ready)
+
+    assert pipeline.config.model == "small"
+    assert pipeline.config.realtime_model == "tiny"
+    # l'executor vecchio non deve sopravvivere: il nuovo lo costruisce _build_recorder
+    assert pipeline._executor is None
+    assert recorders[0].shutdown_called.is_set()
+    assert len(captures) == 2
+    assert captures[1].starts == [None]
+    pipeline.stop()
+
+
+def test_restart_model_keeps_the_microphone_choice(monkeypatch) -> None:
+    recorders: list[FakeRecorder] = []
+    pipeline, captures = make_pipeline(monkeypatch, recorders, ok_devices={"ALSA|Scarlett 2i2 USB"})
+    pipeline.config.input_device = "ALSA|Scarlett 2i2 USB"
+    pipeline.start()
+    wait_until(lambda: pipeline.state == "listening")
+    assert captures[0].starts == ["ALSA|Scarlett 2i2 USB"]
+
+    pipeline.restart_model("small")
+    wait_until(lambda: len(recorders) == 2)
+    wait_until(lambda: pipeline.state == "listening")
+    assert pipeline.config.input_device == "ALSA|Scarlett 2i2 USB"
+    assert captures[1].starts == ["ALSA|Scarlett 2i2 USB"]
+    pipeline.stop()

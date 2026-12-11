@@ -255,7 +255,8 @@ di non lasciare processi a metà durante una prova.
   stata detta e quando è comparsa, con le soglie percettive a 1, 2, 3 secondi.
 - **Barra in alto**: stato (in ascolto / parla / trascrivo), latenza del primo
   testo, latenza media della frase, costo di calcolo, numero di frasi, scarti.
-- **Pannello «instradamento»** (§7).
+- **Pannello «instradamento»** (§7): audio, **modello whisper**, valori OSC/MIDI
+  e **accordi per emozione**.
 
 ![La GUI: trascrizione con parole colorate, pannello parola e pannello frase](img/gui.png)
 
@@ -312,6 +313,45 @@ di frequenza per riga (default 20 al secondo) e la **frase finale passa sempre**
 La casella «manda anche i parziali» si può spegnere: è la scelta giusta per
 comandare una luce che non deve tremare.
 
+**Accordi per emozione (note, non CC)**
+
+Un CC segue un numero che scorre; un accordo è un **evento**. Nel pannello
+«accordo MIDI per emozione» ogni emozione ha una lista di note (default 4,
+modificabili, massimo 8). Quando la sensazione prevalente **cambia**, quelle note
+partono **insieme** sullo stesso canale con la velocity scelta e vengono spente
+dopo `duration_ms`.
+
+| emozione | note di partenza | perché |
+|---|---|---|
+| rabbia | 48 54 55 61 | cluster basso con tritono e semitono |
+| gioia | 60 64 67 72 | maggiore con l'ottava |
+| paura | 49 52 55 58 | settima diminuita |
+| tristezza | 57 60 64 67 | minore con la settima |
+
+Le altre (fiducia, disgusto, sorpresa, attese) hanno accordi analoghi, tutti
+modificabili. Tre regole evitano l'effetto «mitraglia»: si suona **solo al
+cambio** di emozione (`retrigger` spento), c'è un **intervallo minimo** e una
+**soglia** sull'intensità. `↗` su una riga suona quell'accordo subito, senza
+aspettare che venga detto. Alla chiusura i `note_off` pendenti partono comunque,
+così non resta un accordo appeso nel synth.
+
+In cima al pannello ci sono le **scene**: configurazioni complete degli accordi
+che si caricano con un click o con i **tasti `1`–`9`** mentre si guarda la
+trascrizione. Le due di partenza sono la mappatura scritta a mano: `accordi`
+(canale 3, quattro note per emozione) e `singole` (canale 4, una nota fissa per
+emozione). I nomi stanno in **8 caratteri**: si leggono di sfuggita e si
+richiamano con un tasto. Cambiare scena non ricarica nulla: sostituisce solo la
+configurazione degli accordi, lascia le note vecchie e riparte pulito. Per una
+prova in scena basta: `1` = accordi, `2` = note singole, e le scene nuove si
+salvano dalla stessa riga con `salva`.
+
+Sotto, in «comportamento» (richiuso di default): cosa fa un accordo nuovo a
+quello che sta ancora suonando — **sostituisci** (default, il più leggibile),
+**aggiungi** (si sommano e decadono), **tieni premuto** (`latch`: dura finché non
+cambia emozione, con il pulsante «lascia le note» per chiudere a mano) —, la
+**trasposizione** in semitoni per adattare gli otto accordi alla tonalità del
+brano, e l'**arpeggio** in millisecondi (0 = note perfettamente insieme).
+
 **Esempi concreti di instradamento**
 
 | quello che vuoi in scena | valore da accendere | destinazione tipica |
@@ -322,6 +362,8 @@ comandare una luce che non deve tremare.
 | il sistema si «accorge» che la parola è rara | `parola · frequenza zipf` → MIDI CC | valori bassi = parola rara |
 | misurare il ritardo come materiale visivo | `motore · latenza finale` → OSC | numero di millisecondi (0–1 su 2000 ms) |
 | mostrare in scena quanto la macchina è incerta | `parola · confidenza` → OSC | sotto una soglia: nessun effetto |
+| accordo che cambia colore armonico quando la scena passa dalla calma alla collera | **accordo** `rabbia` → MIDI ch 1, 4 note | synth/pad: le note arrivano già insieme |
+| campanello che suona solo quando la frase è davvero `sorpresa` | **accordo** `sorpresa` → soglia 0,5 | evita accordi su emozioni debolmente rilevate |
 
 ---
 
@@ -414,7 +456,10 @@ distingue le scene? il filtro scarta frasi buone?
    e quelle scartate con i loro numeri; se le frasi buone vengono scartate, si
    passa a un filtro più permissivo (`--gate loose`).
 4. **Modello.** `tiny` per la velocità massima, `small` per la qualità (circa 3×
-   il tempo di calcolo, ancora abbondantemente in tempo reale).
+   il tempo di calcolo, ancora abbondantemente in tempo reale). Oltre a
+   `voce --list-models`, il modello si cambia **dalla GUI** (pannello
+   instradamento, «modello whisper») senza riavviare: la frase in corso si perde,
+   il resto continua e la scelta resta salvata per il prossimo avvio.
 5. **Misure.** Si annotano latenza del primo testo e della frase, e la
    distribuzione dei ritardi. Se la prima parola arriva dopo 5 secondi, nessun
    effetto «parola → immagine» è possibile su quel testo.
@@ -500,6 +545,7 @@ sul copione è la strada indicata come prossimo passo, non un lavoro fatto.
 .venv/bin/voce --demo              # GUI con trascrizione simulata
 .venv/bin/voce                     # microfono, modello veloce
 .venv/bin/voce --model small       # più qualità, ancora in tempo reale
+.venv/bin/voce --list-models       # cosa è a bordo, cosa si scarica
 ```
 
 La GUI si apre su <http://127.0.0.1:8848>. La console dice se è tutto a posto e

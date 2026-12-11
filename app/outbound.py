@@ -139,6 +139,111 @@ def default_globals() -> dict:
     }
 
 
+# ------------------------------------------------------------------ accordi
+# Oltre ai CC continui serve un evento *discreto*: la sensazione prevalente di
+# una frase diventa un accordo, cioe' N note premute insieme sullo stesso
+# canale. I valori sono solo un punto di partenza (la GUI li lascia cambiare):
+# consonanze per gioia/fiducia, settime diminuite per paura/disgusto, cluster
+# basso per rabbia, salto d'ottava per sorpresa, sospensione per attese.
+DEFAULT_PROGRAMS: dict[str, tuple[int, ...]] = {
+    "gioia": (60, 64, 67, 72),
+    "tristezza": (57, 60, 64, 67),
+    "rabbia": (48, 54, 55, 61),
+    "paura": (49, 52, 55, 58),
+    "fiducia": (48, 55, 60, 64),
+    "disgusto": (47, 48, 53, 54),
+    "sorpresa": (72, 78, 84, 85),
+    "attese": (43, 50, 55, 60),
+}
+
+NOTES_MAX = 8  # un accordo piu' grande non e' piu' una sensazione
+OVERLAP_MODES = ("replace", "add", "latch")
+
+
+def default_programs() -> dict[str, dict]:
+    return {name: {"on": True, "notes": list(DEFAULT_PROGRAMS[name])} for name in EMOTIONS}
+
+
+def default_notes() -> dict:
+    return {
+        "enabled": False,
+        # dove si legge la sensazione prevalente: frase chiusa o parola in corso
+        "source": "sentence",
+        "channel": 1,
+        "velocity": 100,
+        # "fixed": sempre la stessa velocity; "score": segue l'intensita'
+        "velocity_mode": "fixed",
+        "duration_ms": 700,
+        "min_interval_ms": 400,
+        "threshold": 0.0,
+        # False = un accordo solo quando la sensazione cambia (di norma basta)
+        "retrigger": False,
+        # cosa fa un accordo nuovo a quello che sta ancora suonando:
+        #   "replace" spegne subito il precedente (default: un accordo alla volta)
+        #   "add"     lo lascia morire alla sua durata (i cluster si sommano)
+        #   "latch"   lo tiene premuto finche' non arriva un altro accordo
+        "overlap": "replace",
+        "transpose": 0,
+        # 0 = note insieme; >0 = note sfasate di N ms (accordo "strimpellato")
+        "strum_ms": 0,
+        "programs": default_programs(),
+    }
+
+
+# -------------------------------------------------------------------- scene
+# Le due possibilita' della mappatura scritte a mano
+# (mappatura_emozioni_midi.docx): accordi a 4 note sul canale 3, una nota sola
+# per emozione sul canale 4. Sono scene di partenza, non leggi: si modificano in
+# GUI e si salvano addosso, e in live si cambiano con un tasto (1..9).
+# Nomi corti: si leggono nel pannello e si scelgono al volo in live, dove non
+# c'e' tempo per una frase. Otto caratteri sono il tetto (SCENE_NAME_MAX).
+SCENE_CHORDS = "accordi"      # canale 3
+SCENE_SINGLE = "singole"      # canale 4 (una nota per emozione)
+
+SCENE_NAME_MAX = 8
+
+DOCX_CHORDS: dict[str, tuple[int, ...]] = {
+    "gioia": (64, 68, 71, 75),
+    "tristezza": (53, 56, 60, 63),
+    "rabbia": (37, 44, 50, 53),
+    "paura": (47, 50, 53, 56),
+    "fiducia": (58, 62, 65, 72),
+    "disgusto": (51, 57, 58, 64),
+    "sorpresa": (69, 73, 76, 80),
+    "attese": (55, 60, 62, 65),
+}
+
+DOCX_SINGLE: dict[str, tuple[int, ...]] = {
+    "gioia": (74,),
+    "tristezza": (48,),
+    "rabbia": (39,),
+    "paura": (61,),
+    "fiducia": (83,),
+    "disgusto": (52,),
+    "sorpresa": (89,),
+    "attese": (67,),
+}
+
+
+def _scene(notes_map: dict[str, tuple[int, ...]], **overrides) -> dict:
+    """Una scena = una `notes` completa: si applica e si salva tutta intera."""
+    cfg = default_notes()
+    cfg["enabled"] = True
+    cfg["programs"] = {
+        name: {"on": True, "notes": list(notes_map.get(name, DEFAULT_PROGRAMS[name]))}
+        for name in EMOTIONS
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def default_scenes() -> dict[str, dict]:
+    return {
+        SCENE_CHORDS: _scene(DOCX_CHORDS, channel=3, duration_ms=900, velocity=100),
+        SCENE_SINGLE: _scene(DOCX_SINGLE, channel=4, duration_ms=400, velocity=90),
+    }
+
+
 DEFAULT_BINDINGS: dict[str, dict] = {
     s.id: default_binding(i, s) for i, s in enumerate(SIGNALS)
 }
@@ -303,6 +408,30 @@ class MidiOut:
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
 
+    def send_note_on(self, channel: int, note: int, velocity: int) -> None:
+        if self._port is None:
+            return
+        try:
+            self._port.send(
+                self._mido.Message("note_on", channel=channel, note=note, velocity=velocity)
+            )
+            self.sent += 1
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+
+    def send_note_off(self, channel: int, note: int) -> None:
+        if self._port is None:
+            return
+        try:
+            self._port.send(
+                self._mido.Message("note_off", channel=channel, note=note, velocity=0)
+            )
+            self.sent += 1
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+
     def close(self) -> None:
         if self._port is not None:
             try:
@@ -317,19 +446,29 @@ class MidiOut:
 class Router:
     """Tiene i binding, li applica agli eventi e spedisce fuori dal loop."""
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, scenes_path: Path | None = None) -> None:
         self.path = path
+        self.scenes_path = scenes_path
+        self.scenes: dict[str, dict] = default_scenes()
+        self.active_scene: str | None = next(iter(self.scenes))
         self.osc = OscOut()
         self.midi = MidiOut()
         self.globals = default_globals()
+        self.notes = default_notes()
         self.bindings = copy.deepcopy(DEFAULT_BINDINGS)
         self._last_sent: dict[str, float] = {}
         self._last_value: dict[str, float] = {}
+        # stato del trigger degli accordi: cambia solo quando si manda un accordo
+        self.note_seq = 0
+        self.last_note: dict | None = None
+        self._note_emotion: str | None = None
+        self._note_at = 0.0
         self._q: queue.Queue = queue.Queue(maxsize=2048)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="outbound", daemon=True)
         self._thread.start()
         self.load()
+        self._load_scenes()
 
     # ------------------------------------------------------------ persistenza
     def load(self) -> None:
@@ -366,6 +505,11 @@ class Router:
 
         self.bindings = {sid: _sanitize(sid, b) for sid, b in bindings.items()}
         self.globals = _sanitize_globals(globals_)
+        self.notes = _sanitize_notes(raw.get("notes"))
+        # una modifica a mano esce dalla scena: l'etichetta non deve mentire
+        active = self.scenes.get(self.active_scene or "")
+        if active is not None and active != self.notes:
+            self.active_scene = None
         self.midi.open(self.globals["midi"]["port"] or None)
         if save:
             self.save()
@@ -376,6 +520,7 @@ class Router:
         payload = {
             "version": 1,
             **{k: v for k, v in self.globals.items()},
+            "notes": self.notes,
             "bindings": {
                 sid: b for sid, b in self.bindings.items() if b != DEFAULT_BINDINGS[sid]
             },
@@ -408,6 +553,10 @@ class Router:
             ],
             "bindings": self.bindings,
             "globals": self.globals,
+            "notes": self.notes,
+            "scenes": self.scenes,
+            "active_scene": self.active_scene,
+            "last_note": self.last_note,
             "backends": {
                 "osc": {"available": True, "error": self.osc.last_error, "sent": self.osc.sent},
                 "midi": {
@@ -437,11 +586,138 @@ class Router:
             error = "nessun canale acceso su questo segnale"
         return {"ok": sent > 0, "sent": sent, "value": value, "error": error}
 
+    def test_notes(self, emotion: str) -> dict:
+        """Suona l'accordo di un'emozione, senza aspettare che venga detta.
+
+        Modalita' fissa `replace`: una prova non deve lasciare un accordo
+        appeso nel synth. Arpeggio e trasposizione sono quelli configurati,
+        cosi' la prova suona davvero come suonera' in scena.
+        """
+        cfg = self.notes
+        program = cfg["programs"].get(emotion)
+        if program is None:
+            return {"ok": False, "error": f"emozione sconosciuta: {emotion}"}
+        if not program["notes"]:
+            return {"ok": False, "error": f"nessuna nota impostata per {emotion}"}
+        if not self.midi.ready:
+            return {"ok": False, "error": "nessuna porta MIDI aperta (scegline una)"}
+        notes = _transpose(program["notes"], int(cfg["transpose"]))
+        if not notes:
+            return {"ok": False, "error": "la trasposizione porta le note fuori range"}
+        channel = int(cfg["channel"]) - 1
+        velocity = int(cfg["velocity"])
+        # modalita' fissa `replace`: una prova non deve lasciare note appese
+        self._push(
+            ("notes", channel, tuple(notes), velocity, cfg["duration_ms"], "replace",
+             cfg["strum_ms"])
+        )
+        return {"ok": True, "sent": 1, "notes": notes, "velocity": velocity}
+
+    def release_notes(self) -> dict:
+        """Lascia subito tutto quello che sta suonando (serve con `latch`)."""
+        self._push(("release",))
+        return {"ok": True}
+
+    # -------------------------------------------------------------- le scene
+    def _load_scenes(self) -> None:
+        path = self.scenes_path
+        if path is None or not path.exists():
+            return
+        try:
+            raw = json.loads(path.read_text("utf-8"))
+        except Exception as exc:
+            log.warning("scene illeggibili (%s): uso i default", exc)
+            return
+        if not isinstance(raw, dict):
+            return
+        incoming = raw.get("scenes")
+        scenes: dict[str, dict] = {}
+        if isinstance(incoming, dict):
+            for name, value in incoming.items():
+                clean = str(name).strip()
+                if clean:
+                    scenes[clean] = _sanitize_notes(value)
+        if scenes:
+            self.scenes = scenes
+        active = raw.get("active")
+        self.active_scene = active if isinstance(active, str) and active in self.scenes else None
+        if self.active_scene:
+            self.notes = _sanitize_notes(self.scenes[self.active_scene])
+
+    def _save_scenes(self) -> None:
+        path = self.scenes_path
+        if path is None:
+            return
+        payload = {
+            "version": 1,
+            "active": self.active_scene,
+            "scenes": self.scenes,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", "utf-8")
+        except Exception as exc:
+            log.warning("salvataggio scene fallito: %s", exc)
+
+    def save_scene(self, name: str, notes: dict | None = None) -> dict:
+        """Salva la configurazione accordi corrente (o quella passata) come scena."""
+        clean = str(name or "").strip()
+        if not clean:
+            return {"ok": False, **self.snapshot(), "error": "serve un nome per la scena"}
+        if len(clean) > SCENE_NAME_MAX:
+            return {
+                "ok": False,
+                **self.snapshot(),
+                "error": f"nome troppo lungo (max {SCENE_NAME_MAX} caratteri)",
+            }
+        self.scenes[clean] = _sanitize_notes(self.notes if notes is None else notes)
+        self.active_scene = clean
+        self._save_scenes()
+        return {"ok": True, **self.snapshot()}
+
+    def delete_scene(self, name: str) -> dict:
+        clean = str(name or "").strip()
+        if clean not in self.scenes:
+            return {"ok": False, **self.snapshot(), "error": f"scena sconosciuta: {clean}"}
+        if len(self.scenes) == 1:
+            return {"ok": False, **self.snapshot(), "error": "serve almeno una scena"}
+        del self.scenes[clean]
+        if self.active_scene == clean:
+            self.active_scene = None
+        self._save_scenes()
+        return {"ok": True, **self.snapshot()}
+
+    def apply_scene(self, name: str) -> dict:
+        """Mette in scena una scena: rilascia le note e sostituisce la config.
+
+        E' l'operazione da fare in live: non tocca modello, microfono né valori
+        continui, e non lascia mai un accordo appeso della scena precedente.
+        """
+        clean = str(name or "").strip()
+        scene = self.scenes.get(clean)
+        if scene is None:
+            return {"ok": False, **self.snapshot(), "error": f"scena sconosciuta: {clean}"}
+        self.release_notes()
+        self.notes = _sanitize_notes(scene)
+        # riparte pulita: la stessa emozione deve poter suonare di nuovo
+        self._note_emotion = None
+        self._note_at = 0.0
+        self.active_scene = clean
+        self.save()
+        self._save_scenes()
+        return {"ok": True, **self.snapshot()}
+
+
     # ------------------------------------------------------------- instradare
     def process(self, event: dict) -> None:
         values = event.get("signals")
-        if not values:
-            return
+        # i valori continui possono mancare (evento senza analisi), gli accordi
+        # no: la sensazione prevalente vive in `aggregate`, non nei signals
+        if values:
+            self._process_values(event, values)
+        self._maybe_notes(event)
+
+    def _process_values(self, event: dict, values: dict) -> None:
         self._last_value.update({k: v for k, v in values.items() if v is not None})
         kind = event.get("type")
         if kind != "final" and not self.globals["send_partials"]:
@@ -464,6 +740,61 @@ class Router:
             self._last_sent[sid] = now
             self._dispatch(sid, value, binding=binding)
 
+    def _maybe_notes(self, event: dict) -> None:
+        """Un accordo quando la sensazione prevalente cambia (o a ogni frase).
+
+        Non e' un CC che segue un valore: e' un evento. Per questo di norma si
+        manda solo al *cambio* di emozione dominante, con un intervallo minimo
+        e una soglia, altrimenti una frase lunga farebbe partire lo stesso
+        accordo decine di volte.
+        """
+        cfg = self.notes
+        if not cfg["enabled"] or not self.midi.ready:
+            return
+        kind = event.get("type")
+        if cfg["source"] == "word":
+            if kind not in ("partial", "final"):
+                return
+            # chi ha spento i parziali non si aspetta accordi a ogni parola
+            if kind == "partial" and not self.globals["send_partials"]:
+                return
+            name, score = _dominant_word(event)
+        else:
+            if kind != "final":
+                return
+            name, score = _dominant_sentence(event)
+        if not name or score < cfg["threshold"]:
+            return
+        program = cfg["programs"].get(name)
+        if not program or not program["on"] or not program["notes"]:
+            return
+        if not cfg["retrigger"] and name == self._note_emotion:
+            return
+        now = time.monotonic()
+        if (now - self._note_at) * 1000.0 < cfg["min_interval_ms"]:
+            return
+        velocity = int(cfg["velocity"])
+        if cfg["velocity_mode"] == "score":
+            velocity = round(remap(score, 0.0, 1.0, 40.0, float(cfg["velocity"])))
+        notes = _transpose(program["notes"], int(cfg["transpose"]))
+        if not notes:
+            return  # trasposizione fuori range: meglio nessun accordo che uno sbagliato
+        self._note_emotion = name
+        self._note_at = now
+        self.note_seq += 1
+        self.last_note = {
+            "emotion": name,
+            "score": round(score, 3),
+            "notes": notes,
+            "velocity": velocity,
+            "overlap": cfg["overlap"],
+            "seq": self.note_seq,
+        }
+        self._push(
+            ("notes", int(cfg["channel"]) - 1, tuple(notes), velocity, cfg["duration_ms"],
+             cfg["overlap"], cfg["strum_ms"])
+        )
+
     def _dispatch(self, sid: str, value: float, *, binding: dict | None = None) -> int:
         binding = binding or self.bindings.get(sid)
         if binding is None:
@@ -479,7 +810,7 @@ class Router:
         midi = binding["midi"]
         if midi["on"] and self.midi.ready:
             scaled = remap(value, source["min"], source["max"], midi["min"], midi["max"])
-            self._push(("midi", int(midi["channel"]) - 1, int(midi["cc"]), round(scaled)))
+            self._push(("cc", int(midi["channel"]) - 1, int(midi["cc"]), round(scaled)))
             sent += 1
         return sent
 
@@ -496,23 +827,84 @@ class Router:
                 pass
 
     def _run(self) -> None:
+        # timeline MIDI: (quando, "on"|"off", canale, nota, velocity)
+        # serve sia per i note_off sia per gli accordi "strimpellati", dove i
+        # note_on sono sfasati di `strum_ms` l'uno dall'altro
+        timeline: list[tuple[float, str, int, int, int]] = []
         while not self._stop.is_set():
+            now = time.monotonic()
+            timeline = self._flush_timeline(timeline, now)
+            # se un evento scade prima del prossimo in coda, non si aspetta 0.2s
+            timeout = min(0.2, max(0.0, timeline[0][0] - now)) if timeline else 0.2
             try:
-                item = self._q.get(timeout=0.2)
+                item = self._q.get(timeout=timeout)
             except queue.Empty:
                 continue
             try:
-                if item[0] == "osc":
+                kind = item[0]
+                if kind == "osc":
                     _, host, port, address, value = item
                     self.osc.send(host, port, address, value)
-                else:
+                elif kind == "cc":
                     _, channel, cc, value = item
                     self.midi.send_cc(channel, cc, value)
+                elif kind == "release":
+                    timeline = self._flush_timeline(timeline, float("inf"))
+                elif kind == "notes":
+                    _, channel, notes, velocity, duration, overlap, strum_ms = item
+                    timeline = self._schedule_chord(
+                        timeline, channel, notes, velocity, duration, overlap, strum_ms
+                    )
             except Exception:
                 log.exception("invio outbound fallito")
+        # chiusura: nessuna nota deve restare premuta nel synth
+        self._flush_timeline(timeline, float("inf"))
+
+    def _schedule_chord(
+        self,
+        timeline: list,
+        channel: int,
+        notes,
+        velocity: int,
+        duration,
+        overlap: str,
+        strum_ms,
+    ) -> list:
+        """Accorda le note e decide che fine fa quello che sta gia' suonando."""
+        if overlap in ("replace", "latch"):
+            # un accordo alla volta: si spengono subito le note precedenti
+            timeline = self._flush_timeline(timeline, float("inf"))
+
+        start = time.monotonic()
+        # con `latch` non c'e' scadenza: l'accordo resta finche' non ne arriva un altro
+        release_at = float("inf") if overlap == "latch" else start + max(0.02, duration / 1000.0)
+        strum = max(0.0, float(strum_ms or 0)) / 1000.0
+        for index, note in enumerate(notes):
+            offset = index * strum
+            if offset <= 0:
+                self.midi.send_note_on(channel, note, velocity)
+            else:
+                timeline.append((start + offset, "on", channel, note, velocity))
+            timeline.append((release_at + offset, "off", channel, note, 0))
+        timeline.sort()
+        return timeline
+
+    def _flush_timeline(self, timeline: list, now: float) -> list:
+        while timeline and timeline[0][0] <= now:
+            _, kind, channel, note, velocity = timeline.pop(0)
+            if kind == "on":
+                self.midi.send_note_on(channel, note, velocity)
+            else:
+                self.midi.send_note_off(channel, note)
+        return timeline
 
     def close(self) -> None:
+        """Chiude mandando prima i note_off ancora pendenti."""
         self._stop.set()
+        try:
+            self._thread.join(timeout=1.0)
+        except Exception:
+            pass
         self.osc.close()
         self.midi.close()
 
@@ -583,6 +975,102 @@ def _sanitize_globals(globals_: dict) -> dict:
         "midi": {"port": str(globals_["midi"]["port"] or "")},
         "send_partials": bool(globals_["send_partials"]),
     }
+
+
+def _note_list(value, fallback: list[int]) -> list[int]:
+    """Lista di note da JSON o da stringa ("48 54 55 61", "48,54,55,61").
+
+    Una lista vuota resta vuota: svuotare il campo di un'emozione e' il modo
+    per dire "questa emozione non manda accordi" senza spegnere tutto.
+    """
+    if isinstance(value, str):
+        value = value.replace(",", " ").split()
+    if not isinstance(value, (list, tuple)):
+        return list(fallback)
+    notes: list[int] = []
+    for item in value:
+        try:
+            note = round(float(item))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= note <= 127 and note not in notes:
+            notes.append(note)
+        if len(notes) >= NOTES_MAX:
+            break
+    return notes
+
+
+def _sanitize_notes(raw) -> dict:
+    """Config degli accordi: quella del browser, sempre ricondotta a valori validi."""
+    base = default_notes()
+    raw = raw if isinstance(raw, dict) else {}
+    programs = base["programs"]
+    incoming = raw.get("programs")
+    if isinstance(incoming, dict):
+        for name in EMOTIONS:
+            item = incoming.get(name)
+            if isinstance(item, dict):
+                programs[name] = {
+                    "on": bool(item.get("on", True)),
+                    "notes": _note_list(item.get("notes"), programs[name]["notes"]),
+                }
+            elif isinstance(item, (list, tuple, str)):
+                # forma corta ammessa: "rabbia": [48, 54, 55, 61]
+                programs[name] = {
+                    "on": True,
+                    "notes": _note_list(item, programs[name]["notes"]),
+                }
+    return {
+        "enabled": bool(raw.get("enabled", base["enabled"])),
+        "source": "word" if str(raw.get("source")) == "word" else "sentence",
+        "channel": round(_clamp(_num(raw.get("channel"), 1), 1, 16)),
+        "velocity": round(_clamp(_num(raw.get("velocity"), 100), 1, 127)),
+        "velocity_mode": "score" if str(raw.get("velocity_mode")) == "score" else "fixed",
+        "duration_ms": round(_clamp(_num(raw.get("duration_ms"), 700), 20, 5000)),
+        "min_interval_ms": round(_clamp(_num(raw.get("min_interval_ms"), 400), 0, 10000)),
+        "threshold": _clamp(_num(raw.get("threshold"), 0.0), 0.0, 1.0),
+        "retrigger": bool(raw.get("retrigger", base["retrigger"])),
+        "overlap": _overlap(raw.get("overlap")),
+        "transpose": round(_clamp(_num(raw.get("transpose"), 0), -12, 12)),
+        "strum_ms": round(_clamp(_num(raw.get("strum_ms"), 0), 0, 200)),
+        "programs": programs,
+    }
+
+
+def _overlap(value) -> str:
+    """Come un accordo nuovo tratta quello ancora in suono."""
+    text = str(value or "").strip().lower()
+    return text if text in OVERLAP_MODES else "replace"
+
+
+def _transpose(notes, semitones: int) -> list[int]:
+    """Trasporta l'accordo; le note che uscirebbero da 0..127 si scartano."""
+    if not semitones:
+        return list(notes)
+    return [note + semitones for note in notes if 0 <= note + semitones <= 127]
+
+
+def _dominant_sentence(event: dict) -> tuple[str | None, float]:
+    """Emozione dominante della frase e la sua intensita' (0..1)."""
+    emotion = (event.get("aggregate") or {}).get("emotion")
+    if not isinstance(emotion, dict) or not emotion.get("name"):
+        return None, 0.0
+    try:
+        score = float(emotion.get("score") or 0.0)
+    except (TypeError, ValueError):
+        score = 0.0
+    return str(emotion["name"]), score
+
+
+def _dominant_word(event: dict) -> tuple[str | None, float]:
+    """Emozione dominante dell'ultima parola che ne ha una."""
+    for word in reversed(event.get("words") or []):
+        emotions = word.get("emotions") or {}
+        if not emotions:
+            continue
+        name, score = max(emotions.items(), key=lambda kv: kv[1])
+        return str(name), float(score)
+    return None, 0.0
 
 
 def default_path() -> Path:

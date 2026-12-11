@@ -38,11 +38,24 @@ echo "== modello spaCy italiano (lemma + parte del discorso)"
 echo "== lessici (ItEM, ANEW-It, SUBTLEX-IT)"
 .venv/bin/python scripts/fetch_resources.py
 
+# tiny + small dentro models/: cosi' anche in sviluppo --model small e' offline
+# e non dipende dal primo avvio. VOCE_MODELS="tiny" per risparmiare 486 MB,
+# VOCE_NO_MODELS=1 per non scaricare nulla (whisper arriva al primo avvio).
+if [ "${VOCE_NO_MODELS:-0}" = "1" ]; then
+  echo "== modelli whisper rimandati (VOCE_NO_MODELS=1): li scarica il primo avvio"
+else
+  echo "== modelli whisper (${VOCE_MODELS:-tiny,small}) in models/"
+  .venv/bin/python scripts/bundle/fetch_models.py --models "${VOCE_MODELS:-tiny,small}" \
+    || echo "attenzione: modelli whisper non scaricati, li prendera' il primo avvio"
+fi
+
 cat <<'EOF'
 
 fatto.
 
   .venv/bin/voce --demo        # GUI con trascrizione simulata
   .venv/bin/voce               # microfono, modello tiny su CPU
+  .venv/bin/voce --model small # italiano piu' preciso (a bordo, offline)
+  .venv/bin/voce --list-models # cosa e' a bordo, cosa si scarica
   .venv/bin/voce --list-devices
 EOF

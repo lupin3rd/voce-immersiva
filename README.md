@@ -66,14 +66,51 @@ richiesto: serve a vedere il sistema girare, non a fare teatro.
 ## Come si usa
 
 ```bash
-./scripts/setup.sh          # venv, torch CPU, RealtimeSTT, spaCy, lessici
+./scripts/setup.sh          # venv, torch CPU, RealtimeSTT, spaCy, lessici, whisper tiny+small
 .venv/bin/voce --demo       # GUI con trascrizione simulata (nessun microfono)
 .venv/bin/voce              # microfono vero, tiny su CPU
-.venv/bin/voce --model small
+.venv/bin/voce --model small                     # a bordo, offline
+.venv/bin/voce --model small --realtime-model tiny  # qualita' sul finale, anteprima veloce
+.venv/bin/voce --list-models                     # cosa e' a bordo, cosa si scarica
 .venv/bin/voce --list-devices --mic 3
 ```
 
 La GUI si apre su <http://127.0.0.1:8848>. `--no-browser` per non aprirla.
+
+### Modelli disponibili
+
+`--model` accetta un nome faster-whisper o una cartella con `model.bin`. Due
+modelli sono **inclusi nel bundle** (nessuna rete al primo avvio), gli altri
+sono nomi validi che faster-whisper scarica la prima volta e poi tiene in cache:
+
+| nome | dove | ~peso | nota |
+|---|---|---|---|
+| `tiny` | bundle | 75 MB | default: massima velocità, italiano approssimativo |
+| `small` | bundle | 486 MB | italiano accettabile, ~3× il tempo di `tiny` |
+| `base` | download | 145 MB | poco più preciso di `tiny`, non vale il costo |
+| `medium` | download | 1,5 GB | qualità alta, lento su CPU |
+| `large-v3-turbo` / `turbo` | download | 1,6 GB | quasi `large`, ~4× più veloce: la scelta con GPU |
+| `large-v3` / `large` | download | 3 GB | massima qualità, solo GPU |
+| `*.en`, `distil-*` | download | — | addestrati sull'inglese: da evitare in italiano |
+
+Il modello finale e quello di anteprima sono indipendenti: `small` sul finale e
+`tiny` sull'anteprima è la combinazione che alza la qualità senza perdere
+latenza (l'anteprima è quella che deve arrivare sotto il secondo).
+`--list-models` dice quali sono già a bordo e quanto pesano davvero.
+
+```bash
+.venv/bin/voce --model small                # offline, il bundle lo contiene
+.venv/bin/voce --model medium               # scarica al primo avvio (~1,5 GB)
+.venv/bin/voce --model /percorso/modello    # cartella CTranslate2 tua
+```
+
+**Dalla GUI**: drawer «audio · instradamento» → *modello whisper*. Due tendine
+(finale e anteprima) mostrano per ogni nome se è **a bordo** o **da scaricare**;
+tutte le altre voci si possono provare da «altro nome o cartella». Il cambio
+non richiede riavviare l'app: il server chiude il recognizer, carica i pesi e
+riapre il microfono, e la GUI passa da «carico modelli…» a «in ascolto» (il
+browser resta connesso). La scelta viene salvata in `settings.json`, quindi il
+prossimo avvio riparte da quel modello anche senza `--model`.
 
 ### Console: avvio, stato, chiusura pulita
 
@@ -111,8 +148,9 @@ comportamento anche da terminale.
 
 | flag | default | note |
 |---|---|---|
-| `--model` | `tiny` | modello finale (faster-whisper) |
+| `--model` | `tiny` | modello finale (faster-whisper): `tiny` e `small` sono a bordo, gli altri si scaricano al primo avvio |
 | `--realtime-model` | `tiny` | modello dell'anteprima mentre parli |
+| `--list-models` | — | elenca i modelli whisper (a bordo / da scaricare) ed esce |
 | `--no-realtime` | — | disattiva l'anteprima: metà CPU, solo testo finale |
 | `--device` | `cpu` | `cuda` + `--compute-type float16` se hai i runtime CUDA |
 | `--vad-sensitivity` | `0.4` | alza se il VAD stacca le frasi, abbassa in stanze rumorose |
@@ -345,7 +383,8 @@ lessico più ampio — il loader non cambia.
 
 Ogni numero che il prototipo calcola può uscire verso un altro software
 (Ableton, QLab, TouchDesigner, SuperCollider, Max…) senza toccare il codice:
-si apre **instradamento** in alto a destra e si clicca.
+si apre **instradamento** in alto a destra e si clicca. Nello stesso pannello
+si scelgono il **modello whisper** e gli **accordi MIDI per emozione** (§Accordi).
 
 ![Il pannello instradamento, in modalità demo](docs/img/instradamento.png)
 
@@ -364,7 +403,7 @@ La configurazione si salva da sola nella cartella dati utente
 Verifica senza microfono né hardware:
 
 ```bash
-.venv/bin/python scripts/test_outbound.py     # rimappatura + OSC + routing
+.venv/bin/python scripts/test_outbound.py     # rimappatura + OSC + routing + accordi
 ```
 
 ### Cosa esce
@@ -381,6 +420,105 @@ riga: se un parametro vuole 0–127 invece di 1–127, o se vuoi invertirlo (9�
 si cambiano i due numeri. Il valore è **tagliato** agli estremi, mai wrappato.
 Un segnale che vale `null` (es. valenza di una parola fuori da ANEW-It) **non
 viene spedito**: nessun valore inventato.
+
+### Accordi per emozione (MIDI)
+
+Un CC segue un numero, un accordo è un **evento**: quando la sensazione
+prevalente cambia, partono N note sullo stesso canale, premute insieme e
+spente dopo la durata scelta. È il pannello «accordo MIDI per emozione» nel
+drawer, sotto i valori continui.
+
+```json
+"notes": {
+  "enabled": true,
+  "source": "sentence",        // "sentence" (frase chiusa) | "word" (parola in corso)
+  "channel": 1,
+  "velocity": 100,
+  "velocity_mode": "fixed",    // "fixed" | "score" (segue l'intensità dell'emozione)
+  "duration_ms": 700,
+  "min_interval_ms": 400,
+  "threshold": 0.0,            // manda solo se la dominante supera questa soglia (0..1)
+  "retrigger": false,          // false = un accordo solo al *cambio* di emozione
+  "overlap": "replace",        // "replace" | "add" | "latch" (vedi sotto)
+  "transpose": 0,              // semitoni, -12..12 (adatta gli 8 accordi alla tonalità)
+  "strum_ms": 0,               // 0 = note insieme; >0 = sfasate di N ms
+  "programs": { "rabbia": { "on": true, "notes": [48, 54, 55, 61] }, ... }
+}
+```
+
+Che cosa fa un accordo nuovo all'accordo che sta ancora suonando:
+
+| `overlap` | comportamento | quando serve |
+|---|---|---|
+| `replace` *(default)* | spegne subito le note precedenti, poi suona | un accordo alla volta: il più leggibile |
+| `add` | lascia morire il precedente alla sua durata | cluster che si addensano, pad che si sommano |
+| `latch` | tiene premuto finché non arriva un altro accordo | accordi lunghi: `duration_ms` viene ignorato |
+
+Con `latch` le note non si spengono da sole: c'è **lascia le note** nel pannello
+(e `POST /api/routing/notes/release`) e comunque la chiusura dell'app manda i
+`note_off` mancanti. `transpose` sposta tutte le note senza riscrivere le otto
+liste; `strum_ms` sfalsa i `note_on` (accordo "strimpellato" invece che
+perfettamente simultaneo).
+
+Accordi di partenza (modificabili nota per nota nella GUI, fino a 8 note):
+
+| emozione | note | perché |
+|---|---|---|
+| gioia | 60 64 67 72 | maggiore con l'ottava |
+| tristezza | 57 60 64 67 | minore con la settima |
+| rabbia | 48 54 55 61 | cluster basso con tritono e semitono |
+| paura | 49 52 55 58 | settima diminuita |
+| fiducia | 48 55 60 64 | quinta aperta, stabile |
+| disgusto | 47 48 53 54 | seconda minore, acido |
+| sorpresa | 72 78 84 85 | salto d'ottava e tritono in alto |
+| attese | 43 50 55 60 | sospensione che non risolve |
+
+### Scene: cambiare configurazione al volo
+
+In live non si configura, si **cambia scena**. Una scena è una configurazione
+accordi completa (canale, note per emozione, velocity, durata, comportamento,
+trasposizione, arpeggio). Nel pannello, in cima agli accordi:
+
+- **tendina** con le scene (numerate) + `carica` / `salva` / `elimina`;
+- **tasti `1`–`9`** per richiamarle mentre si è sulla trascrizione, senza mouse
+  (il tasto non scatta se stai scrivendo in un campo);
+- il nome della scena attiva è accanto a «scena»; se modifichi qualcosa a mano
+  diventa `modificata` (non sei più dentro la scena).
+
+Cambiare scena **non** ricarica modello né microfono: sostituisce la `notes`,
+manda i `note_off` di quello che stava suonando (mai un accordo appeso) e
+azzera la memoria del trigger, così la stessa emozione può risuonare subito.
+Le scene stanno in `scenes.json` nella cartella dati e valgono al riavvio.
+
+Le due scene di partenza vengono da `mappatura_emozioni_midi.docx`:
+
+| scena | canale | per ogni emozione |
+|---|---|---|
+| `accordi` | 3 | 4 note insieme (es. rabbia `37 44 50 53`, fiducia `58 62 65 72`) |
+| `singole` | 4 | una nota fissa per emozione (es. rabbia `39`, sorpresa `89`) |
+
+I nomi sono **corti per scelta**: massimo **8 caratteri**, perché in live si
+leggono di sfuggita e si richiamano con un tasto. Si salvano addosso: `carica`
+la scena, la modifichi, `salva` con lo stesso nome.
+API: `GET /api/scenes`, `POST /api/scenes` (nome + eventuali note),
+`POST /api/scenes/apply`, `POST /api/scenes/delete`.
+
+Regole che evitano il synth che «mitraglia»:
+
+1. **solo al cambio** di emozione dominante (`retrigger: false`); con `true`
+   risuona a ogni frase;
+2. **intervallo minimo** (default 400 ms) e **soglia** sull'intensità;
+3. l'emozione dominante della frase è quella calcolata su tutte le parole di
+   contenuto (`aggregate.emotion`), non la più recente;
+4. le note vengono **spente** dopo `duration_ms`; alla chiusura dell'app i
+   `note_off` pendenti partono comunque, così non resta un accordo appeso;
+5. una lista di note vuota spegne quell'emozione; `on: false` la silenzia
+   senza perdere le note salvate;
+6. note che dopo la trasposizione uscirebbero da 0–127 vengono scartate: meglio
+   un accordo più povero che una nota sbagliata.
+
+`↗` su una riga suona quell'accordo subito (serve a provare il synth). La GUI
+mostra l'ultimo accordo partito: emozione, note, velocity.
 
 ### Frequenza e parziali
 
@@ -402,12 +540,14 @@ contato. Su Linux la porta può essere un dispositivo reale o una porta virtuale
 
 ### Cosa non fa (ancora)
 
-- MIDI: solo CC, niente note, pitch-bend, NRPN o sysex.
+- MIDI: niente pitch-bend, NRPN o sysex (CC e accordi sì).
 - OSC: solo un `float32` per messaggio, niente bundle, niente feedback in
   ingresso.
 - Nessuna curva: la rimappatura è lineare.
 - I valori «parola» seguono l'ultima parola di contenuto della frase in corso,
   non la parola cliccata nella trascrizione.
+- Gli accordi non hanno memoria tra le frasi: due frasi con la stessa emozione
+  fanno un solo accordo, a meno di `retrigger`.
 
 ---
 
@@ -437,8 +577,8 @@ contato. Su Linux la porta può essere un dispositivo reale o una porta virtuale
 
 1. **Tarare il filtro sulla tua voce** (domani): una lettura, poi guardare `lp`
    delle frasi accettate e degli scarti; scegliere preset o soglie.
-2. **`--model small`**: costo ~3×, qualità molto più alta, latenza ancora sotto
-   il secondo. Da confrontare con `tiny` sulla stessa lettura.
+2. **`--model small` contro `tiny`**: ora è a bordo, quindi il confronto costa
+   solo tempo (~3×), non un download. Latenza finale ancora sotto il secondo.
 3. **Protocollo di misura**: N frasi lette, WER/CER e distribuzione dei ritardi
    per modello, salvati in CSV. Senza questo, ogni scelta resta un'impressione.
 4. **Allineamento sul copione** (canale A/B del documento): wav2vec2/CTC
@@ -465,10 +605,12 @@ python scripts\bundle\build.py --zip   # -> dist\voce-windows-x86_64.zip
 # poi: scompatta, doppio clic su "Avvia voce.bat"
 ```
 
-Dentro ci sono Python, dipendenze native, lessici, modello spaCy e modello
-whisper `tiny`: il primo avvio è offline. Peso non compresso **~626 MB**
-(senza torch e PyAV, sostituiti da stub: ~890 MB risparmiati). Con
-`--no-model` il bundle scende di altri 75 MB e scarica whisper al primo avvio.
+Dentro ci sono Python, dipendenze native, lessici, modello spaCy e modelli
+whisper `tiny` + `small`: il primo avvio è offline, compreso `--model small`.
+Peso non compresso **~1,1 GB** (senza torch e PyAV, sostituiti da stub: ~890 MB
+risparmiati). Con `--no-model` i modelli non vengono inclusi e il bundle scende
+di ~561 MB (whisper scaricato al primo avvio); `--models tiny` tiene a bordo
+solo il modello veloce.
 
 Su Windows il pacchetto portable porta i dati in `dati\` accanto all'exe
 (instradamento e log), non in `%LOCALAPPDATA%`: la cartella è trasferibile.

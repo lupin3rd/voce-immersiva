@@ -68,6 +68,35 @@ const el = {
   trimSlider: $("trimSlider"),
   trimValue: $("trimValue"),
   sendPartials: $("sendPartials"),
+  modelFinal: $("modelFinal"),
+  modelRealtime: $("modelRealtime"),
+  modelCustom: $("modelCustom"),
+  modelCustomGo: $("modelCustomGo"),
+  modelRefresh: $("modelRefresh"),
+  modelStatus: $("modelStatus"),
+  modelTag: $("modelTag"),
+  notesOn: $("notesOn"),
+  notesChannel: $("notesChannel"),
+  notesVelocity: $("notesVelocity"),
+  notesDuration: $("notesDuration"),
+  notesInterval: $("notesInterval"),
+  notesThreshold: $("notesThreshold"),
+  notesVelocityMode: $("notesVelocityMode"),
+  notesSource: $("notesSource"),
+  notesRetrigger: $("notesRetrigger"),
+  noteRows: $("noteRows"),
+  notesStatus: $("notesStatus"),
+  notesTag: $("notesTag"),
+  notesOverlap: $("notesOverlap"),
+  notesTranspose: $("notesTranspose"),
+  notesStrum: $("notesStrum"),
+  notesRelease: $("notesRelease"),
+  notesBehavTag: $("notesBehavTag"),
+  sceneSelect: $("sceneSelect"),
+  sceneApply: $("sceneApply"),
+  sceneSave: $("sceneSave"),
+  sceneDelete: $("sceneDelete"),
+  sceneActive: $("sceneActive"),
 };
 
 const state = {
@@ -429,9 +458,15 @@ function onRejected(msg) {
   el.sReject.classList.add("on");
 }
 
-function onHello(msg) {
-  const cfg = msg.config || {};
+function onConfig(cfg) {
+  if (!cfg || !cfg.model) return;
   el.engine.textContent = `${cfg.model} / ${cfg.realtime_model} · ${cfg.device} · ${cfg.language}`;
+  if (route.loaded) renderModelSelects(cfg);
+  else if (el.modelTag) el.modelTag.textContent = cfg.model;
+}
+
+function onHello(msg) {
+  onConfig(msg.config || {});
   (msg.history || []).forEach((ev) => onFinal(ev));
   if (msg.last_reject) onRejected(msg.last_reject);
 }
@@ -463,6 +498,15 @@ function connect() {
     switch (msg.type) {
       case "hello":
         onHello(msg);
+        break;
+      case "config":
+        onConfig(msg.config || {});
+        break;
+      case "chord":
+        onChord(msg);
+        break;
+      case "scenes":
+        onScenesEvent(msg);
         break;
       case "state":
         setState(msg.state);
@@ -511,6 +555,11 @@ const route = {
   signals: [],
   bindings: {},
   globals: { osc: { host: "127.0.0.1", port: 9000 }, midi: { port: "" }, send_partials: true },
+  notes: null,
+  scenes: {},
+  activeScene: null,
+  lastNote: null,
+  models: [],
   backends: null,
   values: {},
   rows: new Map(),
@@ -554,6 +603,7 @@ function toggleDrawer(open) {
   if (open && route.loaded) refreshPorts();
   if (open) {
     loadAudio();
+    loadModel();
     startLevelPolling();
   } else {
     stopLevelPolling();
@@ -573,6 +623,10 @@ async function loadRouting() {
     route.signals = data.signals;
     route.bindings = data.bindings;
     route.globals = data.globals;
+    route.notes = data.notes;
+    route.scenes = data.scenes || {};
+    route.activeScene = data.active_scene || null;
+    route.lastNote = data.last_note;
     route.backends = data.backends;
     renderRouting();
   } catch (err) {
@@ -590,12 +644,15 @@ async function saveRouting() {
         osc: route.globals.osc,
         midi: route.globals.midi,
         send_partials: route.globals.send_partials,
+        notes: route.notes,
         bindings: route.bindings,
       }),
     });
     const data = await res.json();
     if (data.ok) {
       route.backends = data.backends;
+      route.activeScene = data.active_scene || null;
+      renderScenes();
       renderStatus();
       el.routeFoot.textContent = "salvato";
     } else {
@@ -688,6 +745,8 @@ function renderRouting() {
 
   renderBadge();
   renderStatus();
+  renderScenes();
+  renderNotes();
   if (!el.routeFoot.textContent || el.routeFoot.textContent === "—") {
     el.routeFoot.textContent = "le modifiche si salvano da sole in data/routing.json";
   }
@@ -827,6 +886,305 @@ async function refreshPorts() {
   } catch {
     /* la GUI resta usabile anche se il refresh delle porte fallisce */
   }
+}
+
+// ------------------------------------------------------------------ modello
+// Il modello si cambia a caldo come il microfono, ma costa di piu': il server
+// chiude il recognizer, ricarica i pesi e riapre il microfono. La GUI resta
+// connessa e mostra lo stato "carico modelli…".
+async function loadModel() {
+  el.modelStatus.textContent = "leggo i modelli…";
+  try {
+    const res = await fetch("/api/model", { cache: "no-store" });
+    const data = await res.json();
+    if (!data.ok) {
+      el.modelStatus.textContent = data.error || "modelli non disponibili";
+      return;
+    }
+    route.models = data.models || [];
+    renderModelSelects(data.config || {});
+    if (data.mode === "demo") {
+      el.modelStatus.textContent = "modalità demo: nessun modello caricato";
+    } else {
+      el.modelStatus.textContent = (data.bundled || []).length
+        ? `a bordo: ${data.bundled.join(", ")} · gli altri si scaricano al primo uso`
+        : "nessun modello a bordo: il primo avvio scarica da Hugging Face";
+    }
+  } catch (err) {
+    el.modelStatus.textContent = `errore nel leggere i modelli: ${err}`;
+  }
+}
+
+function modelOptionLabel(item) {
+  if (!item.bundled) return `${item.id} · da scaricare`;
+  const size = item.bytes ? ` · ${Math.round(item.bytes / 1e6)} MB` : "";
+  return `${item.id} · a bordo${size}`;
+}
+
+function fillModelSelect(select, current) {
+  if (!select) return;
+  select.replaceChildren();
+  const known = new Set();
+  for (const item of route.models) {
+    known.add(item.id);
+    const opt = document.createElement("option");
+    opt.value = item.id;
+    opt.textContent = modelOptionLabel(item);
+    select.append(opt);
+  }
+  if (current && !known.has(current)) {
+    const opt = document.createElement("option");
+    opt.value = current;
+    opt.textContent = `${current} · non in elenco`;
+    select.append(opt);
+  }
+  if (current) select.value = current;
+}
+
+function renderModelSelects(cfg) {
+  fillModelSelect(el.modelFinal, cfg.model);
+  fillModelSelect(el.modelRealtime, cfg.realtime_model);
+  if (el.modelTag) el.modelTag.textContent = cfg.model || "—";
+  if (cfg.model) el.engine.textContent = `${cfg.model} / ${cfg.realtime_model} · ${cfg.device} · ${cfg.language}`;
+}
+
+async function switchModel(payload, label) {
+  el.modelStatus.textContent = `carico ${label}… (qualche secondo)`;
+  setState("loading");
+  try {
+    const res = await fetch("/api/model", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      renderModelSelects(data.config || {});
+      el.modelStatus.textContent = data.note || "modello in caricamento…";
+    } else {
+      el.modelStatus.textContent = `cambio rifiutato: ${data.error || "errore"}`;
+      await loadModel();
+    }
+  } catch (err) {
+    el.modelStatus.textContent = `cambio fallito: ${err}`;
+    await loadModel();
+  }
+}
+
+// ------------------------------------------------------- accordi per emozione
+// Una sensazione prevalente non e' un valore continuo: e' un evento. Quindi
+// qui si configura *cosa* suonare per ogni emozione, non un range.
+function emotionNames() {
+  const prefix = "sentence.emotion.";
+  return route.signals.filter((s) => s.id.startsWith(prefix)).map((s) => s.id.slice(prefix.length));
+}
+
+function renderNotes() {
+  const cfg = route.notes;
+  if (!cfg) return;
+  el.notesOn.checked = Boolean(cfg.enabled);
+  el.notesChannel.value = String(cfg.channel);
+  el.notesVelocity.value = String(cfg.velocity);
+  el.notesDuration.value = String(cfg.duration_ms);
+  el.notesInterval.value = String(cfg.min_interval_ms);
+  el.notesThreshold.value = String(cfg.threshold);
+  el.notesVelocityMode.value = cfg.velocity_mode;
+  el.notesSource.value = cfg.source;
+  el.notesRetrigger.checked = Boolean(cfg.retrigger);
+  el.notesOverlap.value = cfg.overlap || "replace";
+  el.notesTranspose.value = String(cfg.transpose || 0);
+  el.notesStrum.value = String(cfg.strum_ms || 0);
+  if (el.notesBehavTag) el.notesBehavTag.textContent = overlapLabel(cfg.overlap);
+
+  el.noteRows.replaceChildren();
+  for (const name of emotionNames()) {
+    const program = cfg.programs[name] || (cfg.programs[name] = { on: true, notes: [] });
+    el.noteRows.append(noteRow(name, program));
+  }
+  renderNotesStatus();
+}
+
+function noteRow(name, program) {
+  const row = document.createElement("div");
+  row.className = "note-row";
+  row.dataset.emotion = name;
+
+  const label = document.createElement("button");
+  label.className = "chip midi";
+  label.textContent = name;
+  label.title = "accendi o spegni l'accordo di questa emozione";
+
+  const notes = document.createElement("input");
+  notes.type = "text";
+  notes.spellcheck = false;
+  notes.className = "note-input";
+  notes.placeholder = "48 54 55 61";
+  notes.value = (program.notes || []).join(" ");
+  notes.title = "note MIDI (0-127), separate da spazio: premute insieme";
+
+  const test = document.createElement("button");
+  test.className = "route-test";
+  test.textContent = "↗";
+  test.title = "suona questo accordo sulla porta MIDI aperta";
+  test.addEventListener("click", () => testNotes(name));
+
+  const sync = () => label.classList.toggle("on", Boolean(program.on));
+  label.addEventListener("click", () => {
+    program.on = !program.on;
+    sync();
+    renderNotesStatus();
+    queueSave();
+  });
+  notes.addEventListener("input", () => {
+    const parsed = (notes.value.match(/\d+/g) || []).map(Number).filter((n) => n >= 0 && n <= 127);
+    program.notes = [...new Set(parsed)].slice(0, 8);
+    renderNotesStatus();
+    queueSave();
+  });
+
+  sync();
+  row.append(label, notes, test);
+  return row;
+}
+
+function overlapLabel(mode) {
+  return { replace: "sostituisci", add: "aggiungi", latch: "latch" }[mode] || "sostituisci";
+}
+
+async function releaseNotes() {
+  try {
+    const res = await fetch("/api/routing/notes/release", { method: "POST" });
+    const data = await res.json();
+    el.notesStatus.textContent = data.ok ? "note lasciate" : `non rilasciate: ${data.error || "errore"}`;
+  } catch (err) {
+    el.notesStatus.textContent = `rilascio fallito: ${err}`;
+  }
+}
+
+// ------------------------------------------------------------------ scene
+// In live si cambia scena, non si "configura": la tendina serve a preparare, i
+// tasti 1-9 servono a suonare. Una scena e' una `notes` completa.
+const sceneNames = () => Object.keys(route.scenes || {});
+
+function renderScenes() {
+  if (!el.sceneSelect) return;
+  const names = sceneNames();
+  const keep = route.activeScene || el.sceneSelect.value || names[0] || "";
+  el.sceneSelect.replaceChildren();
+  names.forEach((name, index) => {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = `${index + 1} · ${name}`;
+    el.sceneSelect.append(opt);
+  });
+  el.sceneSelect.value = names.includes(keep) ? keep : names[0] || "";
+  if (el.sceneActive) el.sceneActive.textContent = route.activeScene || (names.length ? "modificata" : "—");
+}
+
+async function sceneRequest(path, payload) {
+  try {
+    const res = await fetch(path, {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    });
+    return await res.json();
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+function adoptScenes(data) {
+  if (!data || !data.ok) return false;
+  route.scenes = data.scenes || {};
+  route.activeScene = data.active_scene || null;
+  route.notes = data.notes || route.notes;
+  route.lastNote = data.last_note ?? route.lastNote;
+  renderScenes();
+  renderNotes();
+  return true;
+}
+
+async function applyScene(name) {
+  if (!name) return;
+  const data = await sceneRequest("/api/scenes/apply", { name });
+  if (adoptScenes(data)) {
+    el.notesStatus.textContent = `scena «${name}» · canale ${route.notes.channel} · ${route.notes.enabled ? "attiva" : "disattivata"}`;
+  } else {
+    el.notesStatus.textContent = `scena non caricata: ${data.error || "errore"}`;
+  }
+}
+
+async function saveSceneAs() {
+  const suggested = route.activeScene || `scena${sceneNames().length + 1}`;
+  const name = window.prompt("nome della scena, max 8 caratteri (sovrascrive se esiste)", suggested);
+  if (!name || !name.trim()) return;
+  if (name.trim().length > 8) {
+    el.notesStatus.textContent = `nome troppo lungo: ${name.trim().length} caratteri (max 8)`;
+    return;
+  }
+  const data = await sceneRequest("/api/scenes", { name: name.trim(), notes: route.notes });
+  if (adoptScenes(data)) {
+    el.notesStatus.textContent = `scena «${name.trim()}» salvata · tasti 1-9 per richiamarla`;
+  } else {
+    el.notesStatus.textContent = `scena non salvata: ${data.error || "errore"}`;
+  }
+}
+
+async function deleteScene() {
+  const name = el.sceneSelect.value;
+  if (!name) return;
+  if (!window.confirm(`eliminare la scena «${name}»?`)) return;
+  const data = await sceneRequest("/api/scenes/delete", { name });
+  if (adoptScenes(data)) el.notesStatus.textContent = `scena «${name}» eliminata`;
+  else el.notesStatus.textContent = `scena non eliminata: ${data.error || "errore"}`;
+}
+
+function onScenesEvent(msg) {
+  // un'altra finestra (o il server) ha cambiato scena: la GUI si allinea
+  adoptScenes(msg);
+}
+
+function renderNotesStatus() {
+  const cfg = route.notes;
+  if (!cfg) return;
+  const names = emotionNames();
+  const armed = names.filter((n) => cfg.programs[n]?.on && (cfg.programs[n]?.notes || []).length).length;
+  const midi = route.backends?.midi;
+  const bits = [`canale ${cfg.channel}`, `${armed} accordi pronti`];
+  if (!cfg.enabled) bits.push("disattivato");
+  if (!midi?.available) bits.push("MIDI non disponibile");
+  else if (!midi.open) bits.push("nessuna porta MIDI aperta");
+  if (route.lastNote?.emotion) {
+    const v = route.lastNote.velocity !== undefined ? ` v${route.lastNote.velocity}` : "";
+    bits.push(`ultimo: ${route.lastNote.emotion} (${(route.lastNote.notes || []).join(" ")})${v}`);
+  }
+  el.notesStatus.textContent = bits.join(" · ");
+  if (el.notesTag) el.notesTag.textContent = cfg.enabled ? `${armed}` : "off";
+}
+
+async function testNotes(emotion) {
+  try {
+    const res = await fetch("/api/routing/notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ emotion }),
+    });
+    const data = await res.json();
+    el.notesStatus.textContent = data.ok
+      ? `accordo ${emotion} inviato · ${(data.notes || []).join(" ")} (v${data.velocity})`
+      : `accordo non inviato: ${data.error || "nessuna porta MIDI"}`;
+  } catch (err) {
+    el.notesStatus.textContent = `prova fallita: ${err}`;
+  }
+}
+
+function onChord(msg) {
+  if (!msg.emotion) return;
+  route.lastNote = msg;
+  renderNotesStatus();
 }
 
 // --------------------------------------------------------- ingresso audio
@@ -1011,8 +1369,81 @@ el.sendPartials.addEventListener("change", () => {
   queueSave();
 });
 
+// ------------------------------------------------------------------ modello
+el.modelRefresh.addEventListener("click", () => loadModel());
+el.modelFinal.addEventListener("change", () => switchModel({ model: el.modelFinal.value }, el.modelFinal.value));
+el.modelRealtime.addEventListener("change", () =>
+  switchModel({ realtime_model: el.modelRealtime.value }, el.modelRealtime.value),
+);
+el.modelCustomGo.addEventListener("click", () => {
+  const value = el.modelCustom.value.trim();
+  if (value) switchModel({ model: value }, value);
+});
+
+// ------------------------------------------------------------------ accordi
+function noteNumber(input, key, opts = {}) {
+  input.addEventListener("input", () => {
+    const n = Number(input.value);
+    if (!Number.isFinite(n) || !route.notes) return;
+    route.notes[key] = Math.max(opts.min ?? 0, Math.min(opts.max ?? 99999, n));
+    renderNotesStatus();
+    queueSave();
+  });
+}
+
+el.notesOn.addEventListener("change", () => {
+  if (!route.notes) return;
+  route.notes.enabled = el.notesOn.checked;
+  renderNotesStatus();
+  queueSave();
+});
+el.notesSource.addEventListener("change", () => {
+  if (!route.notes) return;
+  route.notes.source = el.notesSource.value;
+  queueSave();
+});
+el.notesVelocityMode.addEventListener("change", () => {
+  if (!route.notes) return;
+  route.notes.velocity_mode = el.notesVelocityMode.value;
+  queueSave();
+});
+el.notesRetrigger.addEventListener("change", () => {
+  if (!route.notes) return;
+  route.notes.retrigger = el.notesRetrigger.checked;
+  queueSave();
+});
+noteNumber(el.notesChannel, "channel", { min: 1, max: 16 });
+noteNumber(el.notesVelocity, "velocity", { min: 1, max: 127 });
+noteNumber(el.notesDuration, "duration_ms", { min: 20, max: 5000 });
+noteNumber(el.notesInterval, "min_interval_ms", { min: 0, max: 10000 });
+noteNumber(el.notesThreshold, "threshold", { min: 0, max: 1 });
+noteNumber(el.notesTranspose, "transpose", { min: -12, max: 12 });
+noteNumber(el.notesStrum, "strum_ms", { min: 0, max: 200 });
+el.notesOverlap.addEventListener("change", () => {
+  if (!route.notes) return;
+  route.notes.overlap = el.notesOverlap.value;
+  if (el.notesBehavTag) el.notesBehavTag.textContent = overlapLabel(route.notes.overlap);
+  queueSave();
+});
+el.notesRelease.addEventListener("click", () => releaseNotes());
+el.sceneSelect.addEventListener("change", () => {
+  if (el.sceneActive) el.sceneActive.textContent = route.activeScene || "—";
+});
+el.sceneApply.addEventListener("click", () => applyScene(el.sceneSelect.value));
+el.sceneSave.addEventListener("click", () => saveSceneAs());
+el.sceneDelete.addEventListener("click", () => deleteScene());
+
 // ---------------------------------------------------------------- tasti
 document.addEventListener("keydown", (e) => {
+  const typing = Boolean(e.target && e.target.closest && e.target.closest("input, select, textarea"));
+  // 1-9 = cambia scena: in live si suona con i tasti, non col mouse
+  if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && /^[1-9]$/.test(e.key)) {
+    const name = sceneNames()[Number(e.key) - 1];
+    if (name) {
+      applyScene(name);
+      return;
+    }
+  }
   if (e.key === "Escape" && route.open) {
     toggleDrawer(false);
     return;
@@ -1022,7 +1453,7 @@ document.addEventListener("keydown", (e) => {
     renderFollow();
     document.querySelectorAll(".w.sel").forEach((n) => n.classList.remove("sel"));
   }
-  if (e.key === "c") {
+  if (!typing && e.key === "c") {
     el.history.replaceChildren();
   }
 });

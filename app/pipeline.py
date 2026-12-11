@@ -76,13 +76,21 @@ def _resolve_model(name: str) -> str:
     """Modello incluso nel bundle? Allora usa il percorso locale, offline.
 
     faster-whisper accetta sia un nome (che scarica da Hugging Face) sia una
-    cartella con ``model.bin``. Nel bundle la cartella c'è già: cosi' il primo
-    avvio non dipende dalla rete.
+    cartella con ``model.bin``. Nel bundle le cartelle di ``tiny`` e ``small``
+    ci sono già: cosi' il primo avvio non dipende dalla rete. Per gli altri
+    nomi il download al primo avvio è voluto, ma lo si dice invece di lasciare
+    l'utente davanti a un avvio lento senza spiegazione.
     """
     from .paths import whisper_model_dir
 
+    if not name:
+        return name
     local = whisper_model_dir(name)
-    return str(local) if (local / "model.bin").exists() else name
+    if (local / "model.bin").exists():
+        log.info("modello whisper %s dal bundle (%s)", name, local)
+        return str(local)
+    log.info("modello whisper %s non incluso nel bundle: lo scarico da Hugging Face", name)
+    return name
 
 
 def _quality(meta: dict, unknown: float | None = None) -> dict:
@@ -161,8 +169,11 @@ class Pipeline:
 
         La generazione serve a non farsi sovrascrivere lo stato da un thread
         vecchio che non e' riuscito a uscire entro il timeout di stop().
+        L'evento e' nuovo a ogni generazione, altrimenti un riavvio (cambio
+        modello) partirebbe con l'evento gia' settato dallo stop precedente.
         """
         self._generation += 1
+        self._stop = threading.Event()
         return self._stop, self._generation
 
     def stop(self, timeout: float = 8.0) -> None:
@@ -226,6 +237,30 @@ class Pipeline:
             self._emit({"type": "error", "message": f"cattura: {status.get('error') or 'non avviata'}"})
             self._set_state("error")
         return started
+
+    def restart_model(self, model: str | None = None, realtime_model: str | None = None) -> None:
+        """Ricarica il recognizer con un altro modello whisper.
+
+        E' piu' pesante del cambio microfono: il modello vive dentro il
+        recognizer (e nel nostro executor), quindi si chiude tutto e si riapre.
+        Il browser resta connesso e vede lo stato `loading` finche' il modello
+        nuovo non e' caldo: nessun "sembra bloccato".
+        """
+        if model:
+            self.config.model = model
+        if realtime_model:
+            self.config.realtime_model = realtime_model
+        self._set_state("loading")
+        self.stop()
+        self._recorder = None
+        self._executor = None  # obbliga _build_recorder a ricostruirlo
+        self._last_partial = ""
+        self._last_final = ""
+        self._t_start = 0.0
+        self._t_stop = 0.0
+        self._partial_seen = False
+        self.ready = False
+        self.start()
 
     def _emit(self, event: dict) -> None:
         try:

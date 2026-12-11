@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -22,9 +23,11 @@ from fastapi.staticfiles import StaticFiles
 from .audio_capture import TRIM_MAX_DB, TRIM_MIN_DB
 from .audio_devices import list_input_devices, pipewire_active, probe_input_device_safe
 from .lexicons import Analyzer, Lexicon
+from .models import bundled as bundled_models
+from .models import catalogue as model_catalogue
 from .outbound import Router, extract
 from .outbound import default_path as default_routing_path
-from .paths import static_dir
+from .paths import scenes_path, static_dir
 from .pipeline import Config, Pipeline, run_demo
 from .settings import update as update_settings
 
@@ -50,6 +53,7 @@ class Hub:
         self.queue: asyncio.Queue[dict] = asyncio.Queue()
         self.seq = 0
         self.last_reject: dict | None = None
+        self.chord_seq = 0
         self.loop: asyncio.AbstractEventLoop | None = None
 
     def feed_threadsafe(self, event: dict) -> None:
@@ -91,7 +95,9 @@ def create_app(
     lexicons = Lexicon()
     analyzer = Analyzer(lexicons)
     pipeline: Pipeline | None = None
-    router: Router | None = Router(routing_path or default_routing_path()) if outbound else None
+    router: Router | None = (
+        Router(routing_path or default_routing_path(), scenes_path=scenes_path()) if outbound else None
+    )
 
     def current_input() -> str | None:
         """Indice del dispositivo in uso (config viva se il pipeline esiste)."""
@@ -100,6 +106,19 @@ def create_app(
     def current_trim() -> float:
         capture = pipeline.capture if pipeline is not None else None
         return capture.trim_db if capture is not None else config.trim_db
+
+    def config_payload() -> dict:
+        """Config viva (pipeline) o di avvio (demo): la GUI la usa per il banner."""
+        cfg = pipeline.config if pipeline is not None else config
+        return {
+            "model": cfg.model,
+            "realtime_model": cfg.realtime_model,
+            "language": cfg.language,
+            "device": cfg.device,
+            "compute_type": cfg.compute_type,
+            "input_device": current_input(),
+            "trim_db": current_trim(),
+        }
 
     def collect_devices() -> tuple[list, str | None]:
         try:
@@ -175,6 +194,10 @@ def create_app(
             h.last_reject = event
         if "signals" in event and router is not None:
             router.process(event)
+            # un accordo è un evento: la GUI lo mostra quando parte davvero
+            if router.note_seq != h.chord_seq:
+                h.chord_seq = router.note_seq
+                await h.broadcast({"type": "chord", **(router.last_note or {})})
 
         await h.broadcast(event)
 
@@ -187,15 +210,7 @@ def create_app(
                 {
                     "type": "hello",
                     "mode": app.state.mode,
-                    "config": {
-                        "model": config.model,
-                        "realtime_model": config.realtime_model,
-                        "language": config.language,
-                        "device": config.device,
-                        "compute_type": config.compute_type,
-                        "input_device": current_input(),
-                        "trim_db": current_trim(),
-                    },
+                    "config": config_payload(),
                     "lexicons": lexicons.stats,
                     "analyzer": analyzer.model_name,
                     "history": list(hub.history)[-30:],
@@ -261,6 +276,117 @@ def create_app(
         if router is None:
             return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
         return JSONResponse(router.test(str(payload.get("signal") or "")))
+
+    @app.post("/api/routing/notes")
+    async def test_notes(payload: dict) -> JSONResponse:
+        """Suona l'accordo di un'emozione: serve a provare il synth, non a suonare."""
+        if router is None:
+            return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
+        return JSONResponse(router.test_notes(str(payload.get("emotion") or "")))
+
+    @app.get("/api/scenes")
+    async def get_scenes() -> JSONResponse:
+        if router is None:
+            return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
+        return JSONResponse({"ok": True, **router.snapshot()})
+
+    @app.post("/api/scenes")
+    async def save_scene(payload: dict) -> JSONResponse:
+        """Salva la configurazione accordi corrente (o quella inviata) come scena."""
+        if router is None:
+            return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
+        notes = payload.get("notes") if isinstance(payload.get("notes"), dict) else None
+        result = router.save_scene(str(payload.get("name") or ""), notes)
+        if result["ok"]:
+            await hub.broadcast({"type": "scenes", **result})
+        return JSONResponse(result, status_code=200 if result["ok"] else 400)
+
+    @app.post("/api/scenes/apply")
+    async def apply_scene(payload: dict) -> JSONResponse:
+        """Cambia scena al volo: nessun riavvio, nessun modello ricaricato."""
+        if router is None:
+            return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
+        result = router.apply_scene(str(payload.get("name") or ""))
+        if result["ok"]:
+            await hub.broadcast({"type": "scenes", **result})
+        return JSONResponse(result, status_code=200 if result["ok"] else 404)
+
+    @app.post("/api/scenes/delete")
+    async def delete_scene(payload: dict) -> JSONResponse:
+        if router is None:
+            return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
+        result = router.delete_scene(str(payload.get("name") or ""))
+        if result["ok"]:
+            await hub.broadcast({"type": "scenes", **result})
+        return JSONResponse(result, status_code=200 if result["ok"] else 400)
+
+    @app.post("/api/routing/notes/release")
+    async def release_notes() -> JSONResponse:
+        """Lascia subito le note premute (con overlap `latch` sono eterne)."""
+        if router is None:
+            return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
+        return JSONResponse(router.release_notes())
+
+    @app.get("/api/model")
+    async def get_model() -> JSONResponse:
+        """Modelli proposti, quali sono a bordo e quali sono in uso."""
+        return JSONResponse(
+            {
+                "ok": True,
+                "mode": app.state.mode,
+                "config": config_payload(),
+                "models": model_catalogue(),
+                "bundled": bundled_models(),
+            }
+        )
+
+    @app.post("/api/model")
+    async def set_model(payload: dict) -> JSONResponse:
+        """Cambia modello a caldo: chiude il recognizer, ricarica, riapre il mic.
+
+        L'attesa può durare secondi (o minuti se il modello va scaricato): si
+        risponde subito e lo stato arriva dai messaggi `state`/`config`, così il
+        browser non resta con una richiesta appesa.
+        """
+        if pipeline is None:
+            return JSONResponse(
+                {"ok": False, "error": "modalità demo: nessun modello da ricaricare"}, 409
+            )
+        new_model = str(payload.get("model") or "").strip()
+        new_realtime = str(payload.get("realtime_model") or "").strip()
+        if not new_model and not new_realtime:
+            return JSONResponse({"ok": False, "error": "serve 'model' o 'realtime_model'"}, 400)
+        for name in (new_model, new_realtime):
+            if len(name) > 200:
+                return JSONResponse({"ok": False, "error": "nome del modello troppo lungo"}, 400)
+
+        if new_model:
+            pipeline.config.model = new_model
+        if new_realtime:
+            pipeline.config.realtime_model = new_realtime
+        update_settings(
+            model=pipeline.config.model, realtime_model=pipeline.config.realtime_model
+        )
+
+        def reload() -> None:
+            try:
+                pipeline.restart_model()
+            except Exception as exc:  # modello sbagliato, download fallito, GPU piena
+                log.exception("ricarica del modello fallita")
+                hub.feed_threadsafe(
+                    {"type": "error", "message": f"modello: {type(exc).__name__}: {exc}"}
+                )
+
+        threading.Thread(target=reload, name="model-reload", daemon=True).start()
+        await hub.broadcast({"type": "config", "config": config_payload()})
+
+        note = "ricarico il modello…"
+        if pipeline.config.model not in bundled_models():
+            note = (
+                "ricarico il modello… se non è in cache, il primo avvio lo scarica "
+                "da Hugging Face (può volerci qualche minuto)"
+            )
+        return JSONResponse({"ok": True, "config": config_payload(), "note": note})
 
     @app.get("/api/audio")
     async def get_audio() -> JSONResponse:

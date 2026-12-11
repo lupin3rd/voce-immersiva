@@ -58,9 +58,28 @@ def static_dir() -> Path:
     return bundle_root() / "app" / "static"
 
 
+def whisper_models_dir() -> Path:
+    """Cartella dei modelli whisper inclusi nel bundle (può non esistere)."""
+    return bundle_root() / "models"
+
+
 def whisper_model_dir(name: str) -> Path:
     """Cartella di un modello whisper incluso nel bundle (se esiste)."""
-    return bundle_root() / "models" / name
+    return whisper_models_dir() / name
+
+
+def bundled_whisper_models() -> list[str]:
+    """Nomi dei modelli whisper già a bordo, in ordine alfabetico.
+
+    Un modello conta solo se la cartella contiene ``model.bin``: una cartella a
+    metà (download interrotto) non deve sembrare utilizzabile offline.
+    """
+    base = whisper_models_dir()
+    if not base.is_dir():
+        return []
+    return sorted(
+        child.name for child in base.iterdir() if (child / "model.bin").is_file()
+    )
 
 
 def user_data_dir() -> Path:
@@ -111,3 +130,11 @@ def routing_path() -> Path:
         except OSError:
             pass  # bundle di sola lettura o permessi: si riparte dai default
     return target
+
+
+def scenes_path() -> Path:
+    """Scene (preset degli accordi) accanto al routing, nella cartella dati."""
+    override = os.environ.get("VOCE_SCENES")
+    if override:
+        return Path(override).expanduser()
+    return user_data_dir() / "scenes.json"

@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.outbound import Router, extract, osc_message, remap
+from app.outbound import Router, default_notes, extract, osc_message, remap
 
 FAILED = 0
 
@@ -154,6 +154,60 @@ while True:
         break
 # 50 parziali in pochi ms, con rate 20 Hz: deve passarne uno, non cinquanta
 check("router: rate limit sui parziali", 1 <= burst <= 3, True)
+
+# -------------------------------------------------------------------- accordi
+# Un accordo non è un valore che scorre: è un evento. Qui si verifica che
+# parta al cambio di emozione dominante e che le note vengano spente.
+class _FakeMidi:
+    available = True
+    ready = True
+    open_name = "fake"
+    last_error = None
+
+    def __init__(self) -> None:
+        self.ons = []
+        self.offs = []
+        self.sent = 0
+
+    def send_note_on(self, channel, note, velocity) -> None:
+        self.ons.append((channel, note, velocity))
+
+    def send_note_off(self, channel, note) -> None:
+        self.offs.append((channel, note))
+
+    def send_cc(self, channel, cc, value) -> None:
+        pass
+
+    def open(self, name) -> None:
+        pass
+
+    def ports(self):
+        return []
+
+    def close(self) -> None:
+        pass
+
+
+chords = Router(path=None)
+fake = _FakeMidi()
+chords.midi = fake
+chords.notes = default_notes()
+chords.notes.update({"enabled": True, "min_interval_ms": 0, "duration_ms": 60,
+                     "programs": {"rabbia": {"on": True, "notes": [48, 54, 55, 61]}}})
+chord_event = {"type": "final", "aggregate": {"emotion": {"name": "rabbia", "score": 0.8}},
+               "words": [], "signals": {}}
+chords.process(chord_event)
+deadline = time.monotonic() + 2
+while time.monotonic() < deadline and len(fake.offs) < 4:
+    time.sleep(0.01)
+check("accordo rabbia: 4 note insieme", [note for _, note, _ in fake.ons], [48, 54, 55, 61])
+check("accordo: velocity globale", sorted({v for _, _, v in fake.ons}), [100])
+check("accordo: note spente dopo la durata", sorted(note for _, note in fake.offs),
+      [48, 54, 55, 61])
+chords.process(chord_event)
+time.sleep(0.15)
+check("accordo: stessa emozione non ritriggera", len(fake.ons), 4)
+chords.close()
 
 router.close()
 sock.close()

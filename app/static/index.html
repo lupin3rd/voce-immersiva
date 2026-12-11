@@ -99,6 +99,22 @@
     </label>
   </div>
 
+  <details class="fold" id="modelFold">
+    <summary><span>modello whisper</span><span class="fold-tag" id="modelTag">—</span></summary>
+    <div class="drawer-globals">
+      <label class="field"><span>trascrizione finale</span><select id="modelFinal"></select></label>
+      <label class="field"><span>anteprima mentre parli</span><select id="modelRealtime"></select></label>
+      <label class="field wide"><span>altro nome o cartella</span>
+        <div class="row">
+          <input id="modelCustom" spellcheck="false" placeholder="medium, large-v3-turbo, /percorso/modello" />
+          <button class="btn" id="modelCustomGo">usa</button>
+        </div>
+      </label>
+    </div>
+    <p class="drawer-sub" id="modelStatus">—</p>
+    <button class="btn" id="modelRefresh" title="rileggi quali modelli sono a bordo">aggiorna elenco</button>
+  </details>
+
   <div class="drawer-globals">
     <label class="field"><span>OSC host</span><input id="oscHost" spellcheck="false" /></label>
     <label class="field"><span>porta OSC</span><input id="oscPort" type="number" min="1" max="65535" /></label>
@@ -109,11 +125,77 @@
     </label>
   </div>
 
+  <details class="fold" id="notesFold">
+    <summary><span>accordo MIDI per emozione</span><span class="fold-tag" id="notesTag">off</span></summary>
+
+    <div class="scene-row">
+      <label class="field"><span>scena <b id="sceneActive">—</b></span><select id="sceneSelect"></select></label>
+      <button class="btn" id="sceneApply" title="carica questa scena (tasti 1-9 in live)">carica</button>
+      <button class="btn" id="sceneSave" title="salva la configurazione attuale come scena">salva</button>
+      <button class="btn" id="sceneDelete" title="elimina la scena scelta">elimina</button>
+    </div>
+
+    <div class="drawer-globals">
+      <label class="field chk wide">
+        <input type="checkbox" id="notesOn" />
+        <span>manda l'accordo quando cambia la sensazione prevalente</span>
+      </label>
+      <label class="field"><span>canale</span>
+        <input id="notesChannel" type="number" min="1" max="16" step="1" /></label>
+      <label class="field"><span>velocity</span>
+        <input id="notesVelocity" type="number" min="1" max="127" step="1" /></label>
+      <label class="field"><span>durata (ms)</span>
+        <input id="notesDuration" type="number" min="20" max="5000" step="10" /></label>
+      <label class="field"><span>intervallo minimo (ms)</span>
+        <input id="notesInterval" type="number" min="0" max="10000" step="10" /></label>
+      <label class="field"><span>soglia intensità</span>
+        <input id="notesThreshold" type="number" min="0" max="1" step="0.05" /></label>
+      <label class="field"><span>velocity</span>
+        <select id="notesVelocityMode">
+          <option value="fixed">fissa</option>
+          <option value="score">segue l'intensità</option>
+        </select></label>
+      <label class="field"><span>si legge da</span>
+        <select id="notesSource">
+          <option value="sentence">frase chiusa</option>
+          <option value="word">parola in corso</option>
+        </select></label>
+      <label class="field chk wide">
+        <input type="checkbox" id="notesRetrigger" />
+        <span>ripeti anche senza cambio di emozione</span>
+      </label>
+    </div>
+
+    <details class="fold fold-sub">
+      <summary><span>comportamento</span><span class="fold-tag" id="notesBehavTag">sostituisci</span></summary>
+      <div class="drawer-globals">
+        <label class="field wide"><span>un accordo nuovo, a quello che suona</span>
+          <select id="notesOverlap">
+            <option value="replace">sostituisci (spegne il precedente)</option>
+            <option value="add">aggiungi (il precedente muore da solo)</option>
+            <option value="latch">tieni premuto (latch)</option>
+          </select></label>
+        <label class="field"><span>trasposizione (semitoni)</span>
+          <input id="notesTranspose" type="number" min="-12" max="12" step="1" /></label>
+        <label class="field"><span>arpeggio (ms, 0 = accordo)</span>
+          <input id="notesStrum" type="number" min="0" max="200" step="10" /></label>
+        <label class="field wide"><span>&nbsp;</span>
+          <button class="btn" id="notesRelease" title="manda subito i note off di tutto quello che sta suonando">lascia le note</button></label>
+      </div>
+    </details>
+
+    <div class="note-rows" id="noteRows"></div>
+    <p class="drawer-sub" id="notesStatus">—</p>
+  </details>
+
   <p class="drawer-help">
     Un click su <b>OSC</b> o <b>MIDI</b> accende quel canale per quel valore;
     accendili entrambi per mandarlo a tutti e due. Ogni valore è rimappato dal
     suo range di origine (es. valenza 1–9) al range di destinazione
     (MIDI <b>1–127</b>, OSC <b>0–1</b>). <b>↗</b> manda una prova subito.
+    Gli <b>accordi</b> in alto sono un'altra cosa: non seguono un valore, partono
+    come evento quando la sensazione prevalente cambia — piu' note insieme
+    sullo stesso canale, spente dopo la durata scelta.
   </p>
 
   <div class="route-groups" id="routeGroups"></div>

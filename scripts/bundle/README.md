@@ -1,7 +1,7 @@
 # Bundle Linux/Windows
 
 Costruisce un pacchetto **onedir** autoconsistente (Python, dipendenze, lessici,
-modello whisper `tiny`, modello spaCy) **senza torch e senza PyAV**: entrambi
+modelli whisper `tiny` + `small`, modello spaCy) **senza torch e senza PyAV**: entrambi
 sono sostituiti da stub in `scripts/torch_stub` e `scripts/av_stub`.
 
 ## Decisione: portable, non installer (Windows)
@@ -32,8 +32,8 @@ Lo script:
 2. installa `RealtimeSTT` e `silero-vad` con `--no-deps` e compila **PyAudio
    dall'sdist** contro il PortAudio disponibile (un wheel in cache costruito
    altrove può non dichiarare `NEEDED libportaudio.so.2` e rompere l'audio);
-3. scarica i lessici (`scripts/fetch_resources.py`) e il modello whisper
-   (`scripts/bundle/fetch_models.py` → `models/tiny`);
+3. scarica i lessici (`scripts/fetch_resources.py`) e i modelli whisper
+   (`scripts/bundle/fetch_models.py` → `models/tiny`, `models/small`);
 4. esegue PyInstaller con `PYTHONPATH=scripts/torch_stub`, così l'hook di torch
    vede lo stub e non raccoglie 764 MB di framework.
 
@@ -85,7 +85,7 @@ installazione.
 | voce | peso |
 |---|---|
 | `spacy` + `it_core_news_sm` | ~131 MB |
-| `models/tiny` (whisper incluso; omissibile con `--no-model`) | 75 MB |
+| `models/tiny` + `models/small` (whisper incluso; omissibile con `--no-model`) | 561 MB |
 | `ctranslate2` + libs | ~85 MB |
 | `scipy` + libs | ~73 MB |
 | `onnxruntime` | ~35 MB |
@@ -96,16 +96,18 @@ installazione.
 | `data/lexicons` | 5 MB |
 | torch, PyAV, uvloop | **stub / esclusi** (≈890 MB risparmiati) |
 
-Totale `dist/voce`: **~626 MB** (era ~1,4 GB con torch; ~767 MB prima di
-togliere PyAV). Senza modello (`--no-model`) scende di altri 75 MB.
+Totale `dist/voce`: **~1,1 GB** (era ~626 MB col solo `tiny`; ~1,4 GB con torch;
+~767 MB prima di togliere PyAV). Senza modelli (`--no-model`) scende di 561 MB,
+con `--models tiny` di 486 MB.
 
 ## Comandi
 
 ```bash
-./scripts/bundle/build.sh                 # bundle onedir
+./scripts/bundle/build.sh                 # bundle onedir (tiny + small)
 ./scripts/bundle/build.sh --zip           # + archivio e SHA256SUMS.txt
-./scripts/bundle/build.sh --no-model      # senza whisper tiny (primo avvio online)
-./scripts/bundle/build.sh --refresh-data  # riscarica lessici e modello
+./scripts/bundle/build.sh --models tiny   # solo il modello veloce (-486 MB)
+./scripts/bundle/build.sh --no-model      # senza whisper (primo avvio online)
+./scripts/bundle/build.sh --refresh-data  # riscarica lessici e modelli
 ```
 
 `--zip` crea in `dist/`: `voce-linux-x86_64.tar.xz` (o `.zip` su Windows) e
@@ -119,8 +121,14 @@ curl -s localhost:8899/health      # mode live, ready true, lessici caricati
 curl -s localhost:8899/api/audio   # dispositivi di ingresso
 ```
 
-`HF_HUB_OFFLINE=1` dimostra che il modello whisper viene letto da `models/tiny`
-e non scaricato.
+`HF_HUB_OFFLINE=1` dimostra che i modelli whisper vengono letti da `models/tiny`
+e `models/small` e non scaricati:
+
+```bash
+HF_HUB_OFFLINE=1 ./dist/voce/voce --list-models   # tiny, small "a bordo"
+HF_HUB_OFFLINE=1 ./dist/voce/voce --model small --no-console --no-browser --port 8899 &
+curl -s localhost:8899/health                     # il finale usa small, nessun download
+```
 
 Per verificare il portable su Windows: controlla che dopo il primo avvio esista
 `dati\routing.json` accanto a `vocew.exe`, e che **non** sia stata creata
@@ -128,8 +136,8 @@ Per verificare il portable su Windows: controlla che dopo il primo avvio esista
 
 ## Note
 
-- Il modello whisper `tiny` è incluso; `--model small` scarica a runtime nella
-  cache Hugging Face.
+- I modelli whisper `tiny` e `small` sono inclusi; `--model medium`,
+  `large-v3`, `large-v3-turbo` scaricano a runtime nella cache Hugging Face.
 - `libportaudio.so.2` è nel bundle; `libasound.so.2` viene dal sistema (o dal
   bundle se PyInstaller lo raccoglie). Su host con PipeWire/PulseAudio il
   backend ALSA/Pulse funziona tramite la libreria inclusa.

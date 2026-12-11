@@ -31,6 +31,43 @@ def list_devices() -> int:
     return 0
 
 
+def _first(*values) -> str:
+    """Prima stringa non vuota: CLI > impostazioni salvate > default."""
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def list_models(current: str = "tiny", realtime: str = "tiny") -> int:
+    """Cosa è a bordo, cosa si scarica: senza avviare microfono né modello."""
+    from .models import bundled, catalogue
+
+    models = catalogue()
+    on_board = bundled()
+    print(
+        "modelli whisper a bordo (usabili offline): "
+        + (", ".join(on_board) if on_board else "nessuno")
+    )
+    print(f"modello finale: {current} · anteprima: {realtime}")
+    print()
+    print(f"{'modello':<16} {'a bordo':<8} {'dimensione':>12}  nota")
+    for item in models:
+        if not item["bundled"]:
+            size = "da scaricare"
+        elif item["bytes"]:
+            size = f"{item['bytes'] / 1e6:.0f} MB"
+        else:
+            size = "a bordo"
+        mark = "si'" if item["bundled"] else "no"
+        print(f"{item['id']:<16} {mark:<8} {size:>12}  {item['note']}")
+    print()
+    print("uso: voce --model small            # finale piu' preciso (offline)")
+    print("     voce --realtime-model tiny     # anteprima sempre veloce")
+    print("     voce --model large-v3-turbo    # non incluso: scarica al primo avvio")
+    return 0
+
+
 def _build_gate(args):
     """Preset + override espliciti da riga di comando."""
     from .asr import GATE_PRESETS, GateConfig
@@ -63,8 +100,21 @@ def main(argv: list[str] | None = None) -> int:
         description="Trascrizione italiana in tempo reale con profilo lessicale delle parole.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--model", default="tiny", help="modello finale faster-whisper (default: tiny)")
-    parser.add_argument("--realtime-model", default="tiny", help="modello per l'anteprima in tempo reale")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="modello finale faster-whisper (default: tiny, o l'ultimo scelto nella GUI)",
+    )
+    parser.add_argument(
+        "--realtime-model",
+        default=None,
+        help="modello per l'anteprima in tempo reale (default: tiny)",
+    )
+    parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="elenca i modelli whisper disponibili (a bordo e scaricabili) ed esce",
+    )
     parser.add_argument("--language", default="it", help="codice lingua (default: it)")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"], help="default: cpu")
     parser.add_argument("--compute-type", default=None, help="int8 / float16 / float32 (auto per device)")
@@ -122,11 +172,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_devices:
         return list_devices()
 
-    from .pipeline import Config
-    from .server import create_app
     from .settings import load as load_settings
 
     saved = load_settings()
+    # la GUI salva la scelta: al riavvio si riparte da lì, non da tiny
+    model = _first(args.model, saved.get("model"), "tiny")
+    realtime_model = _first(args.realtime_model, saved.get("realtime_model"), "tiny")
+
+    if args.list_models:
+        return list_models(model, realtime_model)
+
+    from .pipeline import Config
+    from .server import create_app
+
     input_device = saved.get("input_device")
     if args.mic is not None:
         # l'indice vale solo per la singola enumerazione: si salva la key stabile
@@ -149,8 +207,8 @@ def main(argv: list[str] | None = None) -> int:
 
     compute_type = args.compute_type or ("float16" if args.device == "cuda" else "int8")
     config = Config(
-        model=args.model,
-        realtime_model=args.realtime_model,
+        model=model,
+        realtime_model=realtime_model,
         language=args.language,
         device=args.device,
         compute_type=compute_type,
