@@ -97,7 +97,20 @@ const el = {
   sceneSave: $("sceneSave"),
   sceneDelete: $("sceneDelete"),
   sceneActive: $("sceneActive"),
+  outLog: $("outLog"),
+  outStats: $("outStats"),
+  outTag: $("outTag"),
+  outPause: $("outPause"),
+  outClear: $("outClear"),
+  modeTag: $("modeTag"),
+  modeHint: $("modeHint"),
+  trigEnabled: $("trigEnabled"),
+  triggerRows: $("triggerRows"),
+  trigAdd: $("trigAdd"),
+  trigDefaults: $("trigDefaults"),
+  trigStatus: $("trigStatus"),
 };
+const modeButtons = Array.from(document.querySelectorAll(".mode-btn"));
 
 const state = {
   follow: true,
@@ -466,6 +479,8 @@ function onConfig(cfg) {
 }
 
 function onHello(msg) {
+  if (msg.output_mode) route.outputMode = msg.output_mode;
+  renderMode();
   onConfig(msg.config || {});
   (msg.history || []).forEach((ev) => onFinal(ev));
   if (msg.last_reject) onRejected(msg.last_reject);
@@ -504,6 +519,13 @@ function connect() {
         break;
       case "chord":
         onChord(msg);
+        break;
+      case "trigger":
+        onTrigger(msg);
+        break;
+      case "mode":
+        route.outputMode = msg.mode;
+        renderMode();
         break;
       case "scenes":
         onScenesEvent(msg);
@@ -564,8 +586,21 @@ const route = {
   values: {},
   rows: new Map(),
   timer: null,
+  // modalità e regole parola → evento
+  outputMode: "analisi",
+  triggers: { enabled: true, rules: [] },
+  lastTrigger: null,
 };
 
+// nastro dell'uscita: la GUI chiede solo i messaggi nuovi (`since = seq`) e li
+// accoda in cima. Il nastro resta anche a drawer chiuso, cosi' riaprendo si
+// vedono le ultime cose uscite invece di un pannello vuoto.
+const outbound = {
+  seq: 0,
+  paused: false,
+  timer: null,
+  max: 80,
+};
 const GROUPS = [
   ["frase", "frase"],
   ["parola", "parola"],
@@ -604,9 +639,12 @@ function toggleDrawer(open) {
   if (open) {
     loadAudio();
     loadModel();
+    loadTriggers();
     startLevelPolling();
+    startOutPolling();
   } else {
     stopLevelPolling();
+    stopOutPolling();
   }
 }
 
@@ -887,6 +925,448 @@ async function refreshPorts() {
     /* la GUI resta usabile anche se il refresh delle porte fallisce */
   }
 }
+
+// ------------------------------------------------------ monitor dell'uscita
+// Il nastro non indovina: legge quello che il thread di uscita ha spedito
+// davvero (OSC, CC, note on/off) e gli errori. Serve a rispondere in scena a
+// "lo sta mandando?" senza un sniffer di rete aperto di fianco.
+const OUT_KINDS = { osc: "OSC", cc: "CC", on: "NOTE", off: "OFF", error: "ERR" };
+
+function outTime(t) {
+  const d = new Date(Number(t) * 1000);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+
+function outText(e) {
+  switch (e.kind) {
+    case "osc":
+      return `${e.host}:${e.port} ${e.address} ${Number(e.value).toFixed(3)}`;
+    case "cc":
+      return `canale ${e.channel} · CC ${e.cc} = ${e.value}`;
+    case "on":
+      return `canale ${e.channel} · nota ${e.note} on · v${e.velocity}`;
+    case "off":
+      return `canale ${e.channel} · nota ${e.note} off`;
+    default:
+      return `${e.channel ? `${e.channel}: ` : ""}${e.text || ""}`;
+  }
+}
+
+function outLine(e) {
+  const li = document.createElement("li");
+  li.className = `out-line ${e.kind}`;
+  const time = document.createElement("span");
+  time.className = "out-time";
+  time.textContent = outTime(e.t);
+  const kind = document.createElement("span");
+  kind.className = "out-kind";
+  kind.textContent = OUT_KINDS[e.kind] || String(e.kind).toUpperCase();
+  const text = document.createElement("span");
+  text.textContent = outText(e);
+  text.title = text.textContent;
+  li.append(time, kind, text);
+  el.outLog.prepend(li);
+  while (el.outLog.children.length > outbound.max) el.outLog.lastChild.remove();
+}
+
+function renderOutStats(data, error) {
+  if (error) {
+    el.outStats.textContent = error;
+    if (el.outTag) el.outTag.textContent = "—";
+    return;
+  }
+  const totals = data.totals || {};
+  const osc = Number(totals.osc || 0);
+  const midi = Number(totals.midi || 0);
+  const bits = [`OSC ${osc}`, `MIDI ${midi}`, `~${Number(data.rate || 0).toFixed(1)} msg/s`];
+  if (outbound.paused) bits.push("in pausa");
+  el.outStats.textContent = bits.join(" · ");
+  if (el.outTag) el.outTag.textContent = String(osc + midi);
+  const oscError = data.backends?.osc?.error;
+  const midiError = data.backends?.midi?.error;
+  if (oscError) el.routeFoot.textContent = `OSC: ${oscError}`;
+  else if (midiError) el.routeFoot.textContent = midiError;
+}
+
+async function pollOutbound(reset = false) {
+  if (outbound.paused && !reset) return;
+  if (reset) {
+    el.outLog.replaceChildren();
+    outbound.seq = 0;
+  }
+  try {
+    const res = await fetch(`/api/routing/log?since=${outbound.seq}`, { cache: "no-store" });
+    const data = await res.json();
+    if (!data.ok) {
+      renderOutStats(null, data.error || "uscita non disponibile");
+      return;
+    }
+    const seq = Number(data.seq) || 0;
+    if (seq < outbound.seq) {
+      // il server e' ripartito: il suo nastro ricomincia da zero
+      el.outLog.replaceChildren();
+      outbound.seq = 0;
+    } else {
+      outbound.seq = seq;
+    }
+    for (const entry of data.entries || []) outLine(entry);
+    renderOutStats(data);
+  } catch (err) {
+    renderOutStats(null, `monitor non raggiungibile: ${err.message || err}`);
+  }
+}
+
+function startOutPolling() {
+  pollOutbound(true);
+  if (outbound.timer) return;
+  outbound.timer = setInterval(() => pollOutbound(false), 500);
+}
+
+function stopOutPolling() {
+  clearInterval(outbound.timer);
+  outbound.timer = null;
+}
+
+// ------------------------------------------- modalità · parola → evento
+// Due modi di produrre l'uscita. In `analisi` decide il modello (lessici,
+// segnali, frase chiusa): preciso ma in ritardo di 1–3 s. In `reattivo` decide
+// una tabella di parole sul parziale: appena la parola compare, l'evento parte.
+const MODE_HINT = {
+  analisi:
+    "per ogni parziale: spaCy + lessici → segnali → MIDI. Le frasi si chiudono " +
+    "col silenzio: il finale arriva 1–3 s dopo, e i segnali seguono quello.",
+  reattivo:
+    "nessuna analisi: il parziale appena arriva viene confrontato con le regole " +
+    "e l'evento parte subito. Niente segnali, niente accordi di frase.",
+};
+
+function renderMode() {
+  const mode = route.outputMode || "analisi";
+  modeButtons.forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
+  if (el.modeTag) el.modeTag.textContent = mode;
+  if (el.modeHint) el.modeHint.textContent = MODE_HINT[mode] || "";
+  // il CSS nasconde i pannelli che esistono solo per l'analisi
+  el.routeDrawer.dataset.mode = mode;
+  renderTriggerStatus();
+}
+
+async function setMode(mode) {
+  if (route.outputMode === mode) return;
+  try {
+    const res = await fetch("/api/mode", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      if (el.modeHint) el.modeHint.textContent = data.error || "modalità non cambiata";
+      return;
+    }
+    route.outputMode = data.mode;
+    renderMode();
+  } catch (err) {
+    if (el.modeHint) el.modeHint.textContent = `modalità non cambiata: ${err}`;
+  }
+}
+
+function defaultTriggerAction() {
+  return { kind: "notes", notes: [60, 64, 67], channel: 3, velocity: 100, duration_ms: 800, cc: 20, value: 127 };
+}
+
+async function loadTriggers() {
+  try {
+    const res = await fetch("/api/triggers", { cache: "no-store" });
+    const data = await res.json();
+    if (!data.ok) {
+      el.trigStatus.textContent = data.error || "regole non disponibili";
+      return;
+    }
+    route.triggers = { enabled: Boolean(data.enabled), rules: data.rules || [] };
+    route.lastTrigger = data.last || route.lastTrigger;
+    renderTriggers();
+  } catch (err) {
+    el.trigStatus.textContent = `regole non lette: ${err}`;
+  }
+}
+
+let trigTimer = null;
+function queueTrigSave() {
+  el.trigStatus.textContent = "…";
+  clearTimeout(trigTimer);
+  trigTimer = setTimeout(saveTriggers, 350);
+}
+
+async function saveTriggers() {
+  try {
+    const res = await fetch("/api/triggers", {
+      method: "PUT",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: route.triggers.enabled, rules: route.triggers.rules }),
+    });
+    const data = await res.json();
+    el.trigStatus.textContent = data.ok
+      ? `${route.triggers.rules.length} regole · ${route.triggers.enabled ? "attive" : "spente"}`
+      : `non salvate: ${data.error || "errore"}`;
+  } catch (err) {
+    el.trigStatus.textContent = `non salvate: ${err}`;
+  }
+}
+
+function notesToText(notes) {
+  return (notes || []).join(" ");
+}
+
+function textToNotes(text) {
+  return (text.match(/\d+/g) || [])
+    .map((n) => Number(n))
+    .filter((n) => n >= 0 && n <= 127)
+    .slice(0, 8);
+}
+
+function actionSummary(action) {
+  if (!action) return "—";
+  if (action.kind === "cc") return `CC ${action.cc} = ${action.value} · ch${action.channel}`;
+  const notes = (action.notes || []).join(" ");
+  return `${notes || "nessuna nota"} · ch${action.channel}`;
+}
+
+function triggerRow(rule, index) {
+  // compressa di default: si vede subito "parole → azione", si apre per correggere
+  const box = document.createElement("details");
+  box.className = "fold fold-sub trigger-row";
+
+  const summary = document.createElement("summary");
+  const words = document.createElement("span");
+  words.className = "trig-summary";
+  words.textContent = (rule.words || []).join(", ") || "nuova regola — scrivi la parola";
+  const tag = document.createElement("span");
+  tag.className = "fold-tag";
+  tag.textContent = actionSummary(rule.action);
+  summary.append(words, tag);
+
+  const head = document.createElement("div");
+  head.className = "trigger-head";
+
+  const wordInput = document.createElement("input");
+  wordInput.type = "text";
+  wordInput.spellcheck = false;
+  wordInput.className = "trig-words";
+  wordInput.value = (rule.words || []).join(", ");
+  wordInput.placeholder = "rabbia, arrabbiato, incazzato";
+  wordInput.title = "parole o frasi che fanno partire l'evento, separate da virgola";
+  wordInput.addEventListener("input", () => {
+    rule.words = wordInput.value
+      .split(",")
+      .map((w) => w.trim())
+      .filter(Boolean);
+    words.textContent = (rule.words || []).join(", ") || "nuova regola — scrivi la parola";
+    queueTrigSave();
+  });
+
+  const test = document.createElement("button");
+  test.className = "route-test";
+  test.textContent = "↗";
+  test.title = "manda adesso questa azione (non serve dire la parola)";
+  test.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    testTrigger(rule);
+  });
+
+  const del = document.createElement("button");
+  del.className = "route-test";
+  del.textContent = "×";
+  del.title = "elimina la regola";
+  del.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    route.triggers.rules.splice(index, 1);
+    renderTriggers();
+    queueTrigSave();
+  });
+
+  head.append(wordInput, test, del);
+
+  const cfg = document.createElement("div");
+  cfg.className = "route-cfg";
+  const action = rule.action || (rule.action = defaultTriggerAction());
+
+  const kind = document.createElement("select");
+  for (const [value, text] of [
+    ["notes", "accordo / note"],
+    ["cc", "control change"],
+  ]) {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = text;
+    kind.append(opt);
+  }
+  kind.value = action.kind === "cc" ? "cc" : "notes";
+
+  const notes = document.createElement("input");
+  notes.type = "text";
+  notes.spellcheck = false;
+  notes.value = notesToText(action.notes);
+  notes.addEventListener("input", () => {
+    action.notes = textToNotes(notes.value);
+    tag.textContent = actionSummary(action);
+    queueTrigSave();
+  });
+
+  const cc = numberInput(action.cc, { min: 0, max: 127, step: 1 });
+  cc.addEventListener("input", () => {
+    action.cc = Math.max(0, Math.min(127, Number(cc.value) || 0));
+    queueTrigSave();
+  });
+  const ccValue = numberInput(action.value, { min: 0, max: 127, step: 1 });
+  ccValue.addEventListener("input", () => {
+    action.value = Math.max(0, Math.min(127, Number(ccValue.value) || 0));
+    queueTrigSave();
+  });
+
+  const channel = numberInput(action.channel, { min: 1, max: 16, step: 1 });
+  channel.addEventListener("input", () => {
+    action.channel = Math.max(1, Math.min(16, Number(channel.value) || 1));
+    queueTrigSave();
+  });
+  const velocity = numberInput(action.velocity, { min: 1, max: 127, step: 1 });
+  velocity.addEventListener("input", () => {
+    action.velocity = Math.max(1, Math.min(127, Number(velocity.value) || 1));
+    queueTrigSave();
+  });
+  const duration = numberInput(action.duration_ms, { min: 20, max: 5000, step: 10 });
+  duration.addEventListener("input", () => {
+    action.duration_ms = Math.max(20, Math.min(5000, Number(duration.value) || 20));
+    queueTrigSave();
+  });
+
+  const cooldown = numberInput(rule.cooldown_ms, { min: 0, max: 10000, step: 10 });
+  cooldown.addEventListener("input", () => {
+    rule.cooldown_ms = Math.max(0, Math.min(10000, Number(cooldown.value) || 0));
+    queueTrigSave();
+  });
+
+  const retrigger = document.createElement("input");
+  retrigger.type = "checkbox";
+  retrigger.checked = Boolean(rule.retrigger);
+  retrigger.addEventListener("change", () => {
+    rule.retrigger = retrigger.checked;
+    queueTrigSave();
+  });
+  const retriggerField = field("ripeti nella stessa frase", retrigger, "chk");
+
+  const notesField = field("note", notes);
+  const ccField = field("CC", cc);
+  const valueField = field("valore", ccValue);
+  const velocityField = field("velocity", velocity);
+  const durationField = field("durata (ms)", duration);
+
+  const sync = () => {
+    const isCc = kind.value === "cc";
+    notesField.hidden = isCc;
+    velocityField.hidden = isCc;
+    durationField.hidden = isCc;
+    ccField.hidden = !isCc;
+    valueField.hidden = !isCc;
+  };
+  kind.addEventListener("change", () => {
+    action.kind = kind.value;
+    sync();
+    tag.textContent = actionSummary(action);
+    queueTrigSave();
+  });
+  sync();
+
+  cfg.append(
+    field("azione", kind),
+    notesField,
+    velocityField,
+    durationField,
+    ccField,
+    valueField,
+    field("canale", channel),
+    field("cooldown (ms)", cooldown),
+    retriggerField,
+  );
+
+  box.append(summary, head, cfg);
+  return box;
+}
+
+function renderTriggers() {
+  if (!el.triggerRows) return;
+  el.triggerRows.replaceChildren();
+  route.triggers.rules.forEach((rule, index) => {
+    el.triggerRows.append(triggerRow(rule, index));
+  });
+  el.trigEnabled.checked = Boolean(route.triggers.enabled);
+  renderTriggerStatus();
+}
+
+function renderTriggerStatus() {
+  if (!el.trigStatus) return;
+  const count = route.triggers.rules.length;
+  const bits = [
+    `${count} regole`,
+    route.triggers.enabled ? "attive" : "spente",
+    `${route.outputMode === "reattivo" ? "reattivo" : "analisi"}`,
+  ];
+  const last = route.lastTrigger;
+  if (last?.label) {
+    const delay = Number.isFinite(last.since_start_ms) ? ` · +${Math.round(last.since_start_ms)} ms` : "";
+    bits.push(`ultima: ${last.label} (${last.detail || "—"}${delay})`);
+  }
+  el.trigStatus.textContent = bits.join(" · ");
+}
+
+async function testTrigger(rule) {
+  if (!(rule.words || []).length) {
+    el.trigStatus.textContent = "scrivi prima la parola: una regola senza parole non esiste";
+    return;
+  }
+  // la regola appena scritta deve arrivare al server prima della prova
+  await saveTriggers();
+  try {
+    const res = await fetch("/api/triggers/test", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: rule.id }),
+    });
+    const data = await res.json();
+    el.trigStatus.textContent = data.ok
+      ? `prova inviata · ${data.trigger?.label || rule.id} (${data.trigger?.detail || "—"})`
+      : `prova non inviata: ${data.error || "errore"}`;
+  } catch (err) {
+    el.trigStatus.textContent = `prova fallita: ${err}`;
+  }
+}
+
+function onTrigger(msg) {
+  route.lastTrigger = msg;
+  renderTriggerStatus();
+}
+
+async function resetTriggers() {
+  try {
+    const res = await fetch("/api/triggers/reset", { method: "POST", cache: "no-store" });
+    const data = await res.json();
+    if (!data.ok) {
+      el.trigStatus.textContent = data.error || "regole non ripristinate";
+      return;
+    }
+    route.triggers = { enabled: Boolean(data.enabled), rules: data.rules || [] };
+    renderTriggers();
+    el.trigStatus.textContent = `${route.triggers.rules.length} regole delle emozioni ripristinate`;
+  } catch (err) {
+    el.trigStatus.textContent = `non ripristinate: ${err}`;
+  }
+}
+
 
 // ------------------------------------------------------------------ modello
 // Il modello si cambia a caldo come il microfono, ma costa di piu': il server
@@ -1368,6 +1848,39 @@ el.sendPartials.addEventListener("change", () => {
   route.globals.send_partials = el.sendPartials.checked;
   queueSave();
 });
+
+// ------------------------------------------------------------ monitor uscita
+el.outPause.addEventListener("click", () => {
+  outbound.paused = !outbound.paused;
+  el.outPause.textContent = outbound.paused ? "riprendi" : "pausa";
+  if (!outbound.paused) pollOutbound(false);
+});
+el.outClear.addEventListener("click", () => {
+  el.outLog.replaceChildren();
+});
+
+// ------------------------------------------- modalità e regole parola → evento
+modeButtons.forEach((button) => {
+  button.addEventListener("click", () => setMode(button.dataset.mode));
+});
+el.trigEnabled.addEventListener("change", () => {
+  route.triggers.enabled = el.trigEnabled.checked;
+  renderTriggerStatus();
+  queueTrigSave();
+});
+el.trigAdd.addEventListener("click", () => {
+  route.triggers.rules.push({
+    // l'id resta stabile dal browser al file: senza, la prova non troverebbe la regola
+    id: `regola${route.triggers.rules.length + 1}-${Date.now().toString(36).slice(-4)}`,
+    label: "nuova",
+    words: [],
+    action: defaultTriggerAction(),
+    cooldown_ms: 600,
+    retrigger: false,
+  });
+  renderTriggers();
+});
+el.trigDefaults.addEventListener("click", () => resetTriggers());
 
 // ------------------------------------------------------------------ modello
 el.modelRefresh.addEventListener("click", () => loadModel());

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from .paths import user_data_dir
 
 
 def settings_path() -> Path:
+    override = os.environ.get("VOCE_SETTINGS")
+    if override:
+        return Path(override).expanduser()
     return user_data_dir() / "settings.json"
 
 

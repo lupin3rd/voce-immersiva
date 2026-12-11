@@ -138,6 +138,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--unknown-ratio", type=float, default=None, help="quota massima di parole fuori vocabolario")
     parser.add_argument("--no-realtime", action="store_true", help="solo trascrizione finale (meno CPU)")
     parser.add_argument(
+        "--mode",
+        choices=["analisi", "reattivo"],
+        default=None,
+        help=(
+            "come produrre l'uscita: 'analisi' = lessici e segnali (default), "
+            "'reattivo' = parole → evento appena arrivano (minimo ritardo)"
+        ),
+    )
+    parser.add_argument(
         "--no-outbound",
         action="store_true",
         help="disattiva l'uscita OSC/MIDI (resta solo la GUI)",
@@ -178,6 +187,9 @@ def main(argv: list[str] | None = None) -> int:
     # la GUI salva la scelta: al riavvio si riparte da lì, non da tiny
     model = _first(args.model, saved.get("model"), "tiny")
     realtime_model = _first(args.realtime_model, saved.get("realtime_model"), "tiny")
+    output_mode = args.mode or (
+        saved.get("output_mode") if saved.get("output_mode") in ("analisi", "reattivo") else "analisi"
+    )
 
     if args.list_models:
         return list_models(model, realtime_model)
@@ -223,7 +235,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     routing_path = Path(args.routing).expanduser() if args.routing else None
-    app = create_app(config, demo=args.demo, routing_path=routing_path, outbound=not args.no_outbound)
+    app = create_app(
+        config,
+        demo=args.demo,
+        routing_path=routing_path,
+        outbound=not args.no_outbound,
+        output_mode=output_mode,
+    )
     url = f"http://{args.host}:{args.port}"
     banner = [
         f"  voce immersiva · {'demo' if args.demo else 'microfono'}",
@@ -233,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
             f" · {config.device} · {config.compute_type}"
         ),
         f"  lingua     {config.language}",
+        (
+            f"  modalita'  {output_mode}"
+            + ("  (parole → evento, nessuna analisi)" if output_mode == "reattivo" else "  (lessici e segnali)")
+        ),
         (
             f"  uscita     {'disattivata' if args.no_outbound else (routing_path or 'data/routing.json')}"
             f"  (OSC/MIDI si configurano dalla GUI)"

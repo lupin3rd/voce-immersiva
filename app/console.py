@@ -125,6 +125,7 @@ class Health:
     ready: bool
     clients: int
     lexicons: dict
+    output_mode: str = "analisi"
 
     @property
     def warming(self) -> bool:
@@ -144,6 +145,7 @@ def probe(host: str, port: int) -> Health | None:
         ready=bool(data.get("ready")),
         clients=int(data.get("clients") or 0),
         lexicons=data.get("lexicons") or {},
+        output_mode=data.get("output_mode") or "analisi",
     )
 
 
@@ -181,6 +183,12 @@ def status_block(app, config, host: str, port: int, health: Health) -> list[str]
 
     row("analizzatore", getattr(analyzer, "model_name", None) or str(analyzer),
         _ok(analyzer is not None))
+
+    if health.mode == "live":
+        if health.output_mode == "reattivo":
+            row("modalita'", "reattivo · parole → evento (nessuna analisi)", "attivo")
+        else:
+            row("modalita'", "analisi · lessici e segnali", "attivo")
 
     model = f"{config.model} · {config.device} · {config.compute_type}"
     if health.mode == "demo":

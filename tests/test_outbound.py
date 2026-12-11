@@ -5,13 +5,16 @@ vede in scena, non in un log.
 """
 
 import struct
+import time
 
 import pytest
 
 from app.outbound import (
     SIGNAL_BY_ID,
     SIGNALS,
+    Router,
     default_binding,
+    default_notes,
     extract,
     osc_message,
     remap,
@@ -98,3 +101,148 @@ def test_default_binding_range_matches_signal() -> None:
     assert binding["source"] == {"min": signal.lo, "max": signal.hi}
     assert binding["osc"]["on"] is False
     assert binding["midi"]["on"] is False
+
+
+# ------------------------------------------------- monitor dell'uscita
+# Il nastro deve mostrare quello che e' uscito *davvero* (thread di uscita),
+# non quello che era acceso nella configurazione. Questi test usano un finto
+# socket e un finto midi: nessuna porta vera, nessuna rete.
+
+
+class FakeOsc:
+    """Sostituto di OscOut: nessun datagram, solo il conteggio degli invii."""
+
+    def __init__(self, error: str | None = None) -> None:
+        self.sent = 0
+        self.last_error = error
+        self.error = error
+        self.messages: list[tuple[str, int, str, float]] = []
+
+    def send(self, host: str, port: int, address: str, value: float) -> bool:
+        if self.error:
+            self.last_error = self.error
+            return False
+        self.sent += 1
+        self.last_error = None
+        self.messages.append((host, port, address, value))
+        return True
+
+    def close(self) -> None:
+        return None
+
+
+class FakeMidi:
+    available = True
+    ready = True
+    open_name = "fake"
+    last_error = None
+
+    def __init__(self) -> None:
+        self.ons: list[tuple[int, int, int]] = []
+        self.offs: list[tuple[int, int]] = []
+        self.ccs: list[tuple[int, int, int]] = []
+        self.sent = 0
+
+    def send_note_on(self, channel: int, note: int, velocity: int) -> None:
+        self.ons.append((channel, note, velocity))
+        self.sent += 1
+
+    def send_note_off(self, channel: int, note: int) -> None:
+        self.offs.append((channel, note))
+        self.sent += 1
+
+    def send_cc(self, channel: int, cc: int, value: int) -> None:
+        self.ccs.append((channel, cc, value))
+        self.sent += 1
+
+    def open(self, name) -> None:
+        return None
+
+    def ports(self) -> list[str]:
+        return ["fake"]
+
+    def close(self) -> None:
+        return None
+
+
+def wait_for(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condizione non raggiunta entro il timeout")
+
+
+@pytest.fixture()
+def monitor():
+    out = Router(path=None)
+    out.osc.close()
+    out.midi.close()
+    out.osc = FakeOsc()
+    out.midi = FakeMidi()
+    yield out
+    out.close()
+
+
+def test_tail_records_the_osc_message_that_left(monitor: Router) -> None:
+    monitor.bindings["sentence.valence"]["osc"]["on"] = True
+    monitor._dispatch("sentence.valence", 5.0)  # 5 su 1..9 -> 0.5 su 0..1
+    wait_for(lambda: monitor.tail(0)["entries"])
+    entry = monitor.tail(0)["entries"][-1]
+    assert entry["kind"] == "osc"
+    assert entry["address"] == "/voce/sentence/valence"
+    assert entry["value"] == pytest.approx(0.5, abs=1e-3)
+    assert entry["port"] == 9000
+    assert entry["t"] > 0
+
+
+def test_tail_since_returns_only_the_new_entries(monitor: Router) -> None:
+    monitor.bindings["word.salience"]["midi"]["on"] = True
+    monitor._dispatch("word.salience", 0.5)
+    wait_for(lambda: monitor.tail(0)["entries"])
+    seq = monitor.tail(0)["seq"]
+
+    monitor._dispatch("word.salience", 0.75)
+    wait_for(lambda: monitor.tail(seq)["entries"])
+    fresh = monitor.tail(seq)["entries"]
+    assert [e["kind"] for e in fresh] == ["cc"]
+    assert fresh[0]["seq"] > seq
+    assert fresh[0]["channel"] == 1
+    assert fresh[0]["cc"] == monitor.bindings["word.salience"]["midi"]["cc"]
+
+
+def test_tail_reports_an_error_once_not_at_every_message(monitor: Router) -> None:
+    monitor.osc = FakeOsc(error="OSCError: host irraggiungibile")
+    monitor.bindings["sentence.valence"]["osc"]["on"] = True
+    for _ in range(3):
+        monitor._dispatch("sentence.valence", 2.0)
+    wait_for(lambda: any(e["kind"] == "error" for e in monitor.tail(0)["entries"]))
+    time.sleep(0.1)
+    errors = [e for e in monitor.tail(0)["entries"] if e["kind"] == "error"]
+    assert len(errors) == 1
+    assert "irraggiungibile" in errors[0]["text"]
+    assert errors[0]["channel"] == "OSC"
+
+
+def test_tail_shows_the_notes_of_a_chord(monitor: Router) -> None:
+    monitor.notes = default_notes()
+    monitor.notes["enabled"] = True
+    monitor._push(("notes", 2, (60, 64), 100, 20, "replace", 0))
+    wait_for(
+        lambda: len([e for e in monitor.tail(0)["entries"] if e["kind"] in ("on", "off")]) >= 4
+    )
+    entries = [e for e in monitor.tail(0)["entries"] if e["kind"] in ("on", "off")]
+    assert [e["kind"] for e in entries] == ["on", "on", "off", "off"]
+    assert entries[0]["note"] == 60
+    assert entries[0]["velocity"] == 100
+    assert entries[0]["channel"] == 3  # canale 0-based 2 -> mostrato 3
+
+
+def test_tail_carries_totals_and_base_rate(monitor: Router) -> None:
+    body = monitor.tail(0)
+    assert body["totals"] == {"osc": 0, "midi": 0}
+    assert body["rate"] >= 0
+    assert body["entries"] == []
+    # i backend sono gli stessi dello snapshot: la GUI non deve chiedere altro
+    assert body["backends"]["midi"]["open"] == "fake"

@@ -27,13 +27,18 @@ from .models import bundled as bundled_models
 from .models import catalogue as model_catalogue
 from .outbound import Router, extract
 from .outbound import default_path as default_routing_path
-from .paths import scenes_path, static_dir
+from .paths import scenes_path, static_dir, triggers_path
 from .pipeline import Config, Pipeline, run_demo
 from .settings import update as update_settings
+from .triggers import Engine as TriggerEngine
 
 log = logging.getLogger("voce.server")
 STATIC = static_dir()
 HISTORY_MAX = 200
+# Come si produce l'uscita: `analisi` = il percorso completo (lessici, segnali,
+# accordi sulla frase); `reattivo` = solo parole → evento, appena il parziale
+# arriva. La differenza non è il modello, è l'attesa della fine della frase.
+OUTPUT_MODES = ("analisi", "reattivo")
 
 
 def _assets_version() -> int:
@@ -42,6 +47,35 @@ def _assets_version() -> int:
         return int(max(path.stat().st_mtime * 1000 for path in STATIC.iterdir()))
     except (OSError, ValueError):
         return 0
+
+
+def load_triggers(path: Path) -> dict:
+    """Regole parola → evento: dal file se c'è, altrimenti i default.
+
+    Un file illeggibile non deve impedire di andare in scena: si torna ai
+    default (le otto emozioni) e lo si scrive nel log.
+    """
+    from .triggers import default_config
+
+    if path is None or not path.exists():
+        return default_config()
+    try:
+        raw = json.loads(path.read_text("utf-8"))
+    except Exception as exc:
+        log.warning("regole illeggibili (%s): uso i default", exc)
+        return default_config()
+    return raw if isinstance(raw, dict) else default_config()
+
+
+def save_triggers(path: Path, config: dict) -> None:
+    from .triggers import SCHEMA_VERSION
+
+    payload = {"version": SCHEMA_VERSION, **config}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    except Exception as exc:
+        log.warning("salvataggio regole fallito: %s", exc)
 
 
 class Hub:
@@ -90,6 +124,7 @@ def create_app(
     demo: bool = False,
     routing_path: Path | None = None,
     outbound: bool = True,
+    output_mode: str = "analisi",
 ) -> FastAPI:
     hub = Hub()
     lexicons = Lexicon()
@@ -98,6 +133,7 @@ def create_app(
     router: Router | None = (
         Router(routing_path or default_routing_path(), scenes_path=scenes_path()) if outbound else None
     )
+    triggers = TriggerEngine(load_triggers(triggers_path()))
 
     def current_input() -> str | None:
         """Indice del dispositivo in uso (config viva se il pipeline esiste)."""
@@ -162,6 +198,7 @@ def create_app(
     app.state.analyzer = analyzer
     app.state.router = router
     app.state.mode = "demo" if demo else "live"
+    app.state.output_mode = output_mode if output_mode in OUTPUT_MODES else "analisi"
 
     async def _consume(h: Hub, an: Analyzer) -> None:
         while True:
@@ -177,19 +214,47 @@ def create_app(
         event["seq"] = h.seq
         event["ts"] = round(time.time() * 1000)
 
+        # fine di una frase (o nuovo attacco di voce): le regole tornano
+        # disponibili, altrimenti la seconda "rabbia" della scena non parte
+        if kind == "state" and event.get("state") == "recording":
+            triggers.reset()
+
         if kind in ("partial", "final"):
-            result = await asyncio.to_thread(
-                an.analyze, event.get("text", ""), 60, event.get("timings")
-            )
+            text = event.get("text", "")
+            reactive = app.state.output_mode == "reattivo"
+            # in reattivo l'analisi non serve a decidere niente: la si salta e
+            # si tengono solo le parole per mostrare il testo (spaCy costa
+            # ~30-60 ms a ogni parziale, ed è tutto ritardo sulla parola)
+            if reactive:
+                result = await asyncio.to_thread(an.quick, text, 60, event.get("timings"))
+            else:
+                result = await asyncio.to_thread(an.analyze, text, 60, event.get("timings"))
             event["words"] = result["words"]
             event["aggregate"] = result["aggregate"]
-            # i valori instradabili viaggiano con l'evento: la GUI li mostra
-            # nella riga di ogni segnale, il router li manda fuori
-            event["signals"] = extract(event)
+            if not reactive:
+                # i valori instradabili viaggiano con l'evento: la GUI li mostra
+                # nella riga di ogni segnale, il router li manda fuori
+                event["signals"] = extract(event)
+            # --- parola → evento: parte qui, senza aspettare la fine frase.
+            # Va prima del reset: il finale ripete il testo del parziale, e la
+            # memoria per frase evita di mandare due volte lo stesso evento.
+            fired = triggers.feed(text)
+
             if kind == "final":
                 h.history.append(event)
                 # un finale chiude la frase: la GUI azzera il parziale
                 event["close_partial"] = True
+                triggers.reset()
+            for rule in fired:
+                result = (
+                    router.fire(rule, delay_ms=event.get("since_start_ms"))
+                    if router is not None
+                    else {"ok": False}
+                )
+                if not result.get("ok"):
+                    log.warning("regola %s non partita: %s", rule["id"], result.get("error"))
+            if fired and router is not None and router.last_trigger is not None:
+                await h.broadcast({"type": "trigger", **router.last_trigger})
         elif kind == "rejected":
             h.last_reject = event
         if "signals" in event and router is not None:
@@ -210,6 +275,7 @@ def create_app(
                 {
                     "type": "hello",
                     "mode": app.state.mode,
+                    "output_mode": app.state.output_mode,
                     "config": config_payload(),
                     "lexicons": lexicons.stats,
                     "analyzer": analyzer.model_name,
@@ -249,6 +315,7 @@ def create_app(
             {
                 "ok": True,
                 "mode": app.state.mode,
+                "output_mode": app.state.output_mode,
                 "clients": len(hub.clients),
                 "ready": pipeline.ready if pipeline is not None else True,
                 "state": pipeline.state if pipeline is not None else "demo",
@@ -257,6 +324,64 @@ def create_app(
                 "lexicons": lexicons.stats,
             }
         )
+
+    @app.get("/api/mode")
+    async def get_mode() -> JSONResponse:
+        """Come si produce l'uscita: analisi completa o parole → evento."""
+        return JSONResponse(
+            {"ok": True, "mode": app.state.output_mode, "modes": list(OUTPUT_MODES)}
+        )
+
+    @app.post("/api/mode")
+    async def set_mode(payload: dict) -> JSONResponse:
+        """Cambio a caldo: in `reattivo` si salta l'analisi, non il modello."""
+        mode = str(payload.get("mode") or "").strip()
+        if mode not in OUTPUT_MODES:
+            return JSONResponse(
+                {"ok": False, "error": f"modalità sconosciuta: {mode or '—'}"}, 400
+            )
+        app.state.output_mode = mode
+        triggers.reset()
+        update_settings(output_mode=mode)
+        await hub.broadcast({"type": "mode", "mode": mode})
+        return JSONResponse({"ok": True, "mode": mode})
+
+    @app.get("/api/triggers")
+    async def get_triggers() -> JSONResponse:
+        """Regole parola → evento + l'ultima che è partita davvero."""
+        last = router.last_trigger if router is not None else None
+        return JSONResponse({"ok": True, **triggers.snapshot(), "last": last})
+
+    @app.put("/api/triggers")
+    async def put_triggers(payload: dict) -> JSONResponse:
+        triggers.set_rules(payload)
+        save_triggers(triggers_path(), triggers.snapshot())
+        last = router.last_trigger if router is not None else None
+        return JSONResponse({"ok": True, **triggers.snapshot(), "last": last})
+
+    @app.post("/api/triggers/reset")
+    async def reset_triggers() -> JSONResponse:
+        """Rimette le otto regole delle emozioni (quelle del documento)."""
+        from .triggers import default_config
+
+        triggers.set_rules(default_config())
+        save_triggers(triggers_path(), triggers.snapshot())
+        last = router.last_trigger if router is not None else None
+        return JSONResponse({"ok": True, **triggers.snapshot(), "last": last})
+
+    @app.post("/api/triggers/test")
+    async def test_trigger(payload: dict) -> JSONResponse:
+        """Suona adesso l'azione di una regola: si prova il synth, non l'ASR."""
+        rule_id = str(payload.get("id") or "").strip()
+        rule = next((r for r in triggers.rules if r["id"] == rule_id), None)
+        if rule is None:
+            return JSONResponse({"ok": False, "error": f"regola sconosciuta: {rule_id}"}, 404)
+        if router is None:
+            return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
+        result = router.fire({**rule, "text": rule["words"][0]})
+        if result.get("ok") and router.last_trigger is not None:
+            await hub.broadcast({"type": "trigger", **router.last_trigger})
+        return JSONResponse(result)
 
     @app.get("/api/routing")
     async def get_routing() -> JSONResponse:
@@ -270,6 +395,18 @@ def create_app(
             return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"}, 409)
         snapshot = router.apply(payload)
         return JSONResponse({"ok": True, **snapshot})
+
+    @app.get("/api/routing/log")
+    async def routing_log(since: int = 0) -> JSONResponse:
+        """Cosa e' uscito davvero: OSC, CC, note on/off ed errori, in ordine.
+
+        La GUI fa poll con `since = seq` e mostra solo il nastro nuovo: cosi' il
+        pannello prova che un messaggio e' partito, non solo che un binding e'
+        acceso. Con `--no-outbound` risponde `ok: false` e la GUI lo dice.
+        """
+        if router is None:
+            return JSONResponse({"ok": False, "error": "uscita disattivata (--no-outbound)"})
+        return JSONResponse({"ok": True, **router.tail(max(0, since))})
 
     @app.post("/api/routing/test")
     async def test_routing(payload: dict) -> JSONResponse:

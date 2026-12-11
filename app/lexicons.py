@@ -300,6 +300,48 @@ class Analyzer:
             self._cache[key] = entry
         return entry
 
+    def quick(self, text: str, max_words: int = 60, timings: list[dict] | None = None) -> dict:
+        """Solo il testo, senza spaCy e senza profilo lessicale (reattivo).
+
+        In modalità reattivo le parole servono alla GUI per *mostrare* la frase,
+        non per misurare niente: quindi si tokenizza con lo split e si evita
+        l'analisi per ogni parziale, che è la voce di costo vera (~30-60 ms per
+        parziale con spaCy). Nessun valore emotivo inventato: `known` è False.
+        """
+        from .text import phonology
+
+        words: list[dict] = []
+        for raw in (text or "").split():
+            if not any(ch.isalnum() for ch in raw):
+                continue
+            token = raw.strip(".,;:!?«»\"'()[]")
+            if not token:
+                continue
+            lemma_lower = token.lower()
+            payload = {
+                "text": token,
+                "lemma": lemma_lower,
+                "pos": "",
+                "function": lemma_lower in LIGHT_LEMMAS or lemma_lower in GRAMMAR_LEMMAS,
+                "known": False,
+                "zipf": None,
+                "emotions": None,
+                "emotion": None,
+                "valence": None,
+                "arousal": None,
+                "dominance": None,
+                "concreteness": None,
+                "imageability": None,
+                "familiarity": None,
+                **phonology(token),
+            }
+            words.append(payload)
+            if len(words) >= max_words:
+                break
+        if timings:
+            _attach_timings(words, timings)
+        return {"words": words, "aggregate": {}}
+
     def analyze(self, text: str, max_words: int = 60, timings: list[dict] | None = None) -> dict:
         """Restituisce parole arricchite + aggregati di frase.
 

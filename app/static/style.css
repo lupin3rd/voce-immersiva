@@ -695,3 +695,159 @@ body {
   width: 100%;
   accent-color: #7fd1a0;
 }
+
+/* ------------------------------------------------- monitor dell'uscita */
+/* Il nastro OSC/MIDI: mono, tabellare, righe compatte. Il colore dice il
+   tipo di messaggio (stesse tinte dei chip), il rosso dice errore. */
+.out-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.out-head .drawer-sub { margin: 0; }
+.out-head .btn { padding: 4px 8px; font-size: 10px; }
+
+.out-log {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 4px 6px;
+  max-height: 190px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #0e0e11;
+  scrollbar-width: thin;
+  scrollbar-color: #2a2a30 transparent;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.out-log:empty::before {
+  content: "nessun messaggio ancora inviato";
+  display: block;
+  padding: 6px 2px;
+  color: var(--ink-faint);
+}
+.out-line {
+  display: grid;
+  grid-template-columns: auto 32px minmax(0, 1fr);
+  gap: 10px;
+  padding: 1px 0;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+.out-line > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.out-time { color: var(--ink-faint); }
+.out-kind {
+  font-size: 9px;
+  letter-spacing: .08em;
+  color: var(--ink-faint);
+}
+.out-line.osc .out-kind { color: #9fd0f0; }
+.out-line.cc .out-kind { color: #d9b7f2; }
+.out-line.on .out-kind { color: var(--ok); }
+.out-line.off .out-kind { color: var(--ink-faint); }
+.out-line.error { color: #e2685f; }
+.out-line.error .out-kind { color: #e2685f; }
+.out-line.new { animation: out-in .35s ease-out; }
+@keyframes out-in {
+  from { background: rgb(255 255 255 / .07); }
+  to { background: transparent; }
+}
+.out-hint {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--ink-faint);
+}
+.out-hint b { color: var(--ink-dim); font-weight: 600; }
+
+/* -------------------------------------------- modalità · parola → evento */
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.mode-btn {
+  padding: 8px 10px;
+  font-size: 11px;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+.mode-btn.on {
+  color: var(--ink);
+  border-color: hsl(146 45% 40% / .8);
+  background: hsl(146 45% 30% / .22);
+}
+.mode-btn[data-mode="reattivo"].on {
+  border-color: hsl(38 70% 55% / .8);
+  background: hsl(38 70% 45% / .18);
+}
+
+.trigger-rows { margin: 10px 0; }
+.trigger-row {
+  border-bottom: 1px solid #1a1a1f;
+  padding: 8px 0;
+}
+.trigger-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 22px 22px;
+  gap: 6px;
+  align-items: center;
+}
+.trigger-head input,
+.trigger-row input,
+.trigger-row select {
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #0e0e11;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+.trigger-head .trig-words {
+  font-size: 11px;
+  color: var(--ink);
+}
+.trigger-row .route-cfg { padding: 6px 0 2px; }
+.trigger-row .cfg-field[hidden] { display: none; }
+.trigger-row .cfg-field.chk { flex-direction: row; align-items: center; gap: 6px; }
+.trigger-row .cfg-field.chk > span { font-size: 9px; }
+
+/* in reattivo non esistono segnali, accordi di frase né valori live */
+.drawer[data-mode="reattivo"] .route-groups,
+.drawer[data-mode="reattivo"] #notesFold { display: none; }
+
+/* una regola è una riga compressa: "parole → azione", si apre per correggere */
+.trigger-row.fold {
+  padding: 0;
+  border-bottom: 1px solid #1a1a1f;
+}
+.trigger-row > summary {
+  padding: 7px 0;
+  gap: 8px;
+  font-size: 10px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.trigger-row > summary:hover .trig-summary { color: var(--ink-dim); }
+.trigger-row[open] > summary { margin-bottom: 6px; }
+.trig-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+.trigger-row .trigger-head { margin-bottom: 2px; }

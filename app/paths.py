@@ -138,3 +138,11 @@ def scenes_path() -> Path:
     if override:
         return Path(override).expanduser()
     return user_data_dir() / "scenes.json"
+
+
+def triggers_path() -> Path:
+    """Regole parola → evento della modalità reattiva."""
+    override = os.environ.get("VOCE_TRIGGERS")
+    if override:
+        return Path(override).expanduser()
+    return user_data_dir() / "triggers.json"

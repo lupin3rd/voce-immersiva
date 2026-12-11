@@ -4,6 +4,8 @@ Il cambio modello non deve mai lasciare la GUI appesa: si risponde subito e lo
 stato arriva dai messaggi `state`/`config`.
 """
 
+import time
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -144,3 +146,49 @@ def test_delete_last_scene_is_refused(routing_client: TestClient) -> None:
     res = routing_client.post("/api/scenes/delete", json={"name": "singole"})
     assert res.status_code == 400
     assert res.json()["ok"] is False
+
+
+# ------------------------------------------------- monitor dell'uscita
+def test_routing_log_endpoint_is_empty_before_anything_leaves(
+    routing_client: TestClient,
+) -> None:
+    body = routing_client.get("/api/routing/log").json()
+    assert body["ok"] is True
+    assert body["entries"] == []  # nessun canale acceso: nessun messaggio
+    assert body["seq"] == 0
+    assert body["totals"] == {"osc": 0, "midi": 0}
+    assert isinstance(body["rate"], (int, float))
+
+
+def test_routing_log_is_refused_without_outbound(demo_client: TestClient) -> None:
+    body = demo_client.get("/api/routing/log").json()
+    assert body["ok"] is False
+    assert "disattivata" in body["error"]
+
+
+def test_routing_log_shows_the_probe_that_left(routing_client: TestClient) -> None:
+    """Giro completo: accendo OSC, mando la prova, il nastro la mostra.
+
+    Il datagramma va su un UDP locale senza listener: quello che conta e' che
+    l'invio sia riuscito e finito nel nastro, non che qualcuno ascolti.
+    """
+    snap = routing_client.get("/api/routing").json()
+    binding = snap["bindings"]["sentence.valence"]
+    binding["osc"]["on"] = True
+    res = routing_client.put("/api/routing", json={"bindings": {"sentence.valence": binding}})
+    assert res.json()["ok"] is True
+
+    probe = routing_client.post("/api/routing/test", json={"signal": "sentence.valence"}).json()
+    assert probe["ok"] is True and probe["sent"] >= 1
+
+    entries = []
+    for _ in range(50):
+        body = routing_client.get("/api/routing/log").json()
+        entries = [e for e in body["entries"] if e["kind"] == "osc"]
+        if entries:
+            break
+        time.sleep(0.02)
+    assert entries, "il messaggio OSC non e' comparso nel nastro"
+    assert entries[-1]["address"] == "/voce/sentence/valence"
+    assert entries[-1]["port"] == 9000
+    assert routing_client.get("/api/routing/log?since=0").json()["totals"]["osc"] >= 1

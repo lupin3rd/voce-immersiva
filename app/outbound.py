@@ -29,10 +29,17 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
 log = logging.getLogger("voce.outbound")
+
+# Quanti messaggi tenere in memoria per il monitor della GUI. Serve a *vedere*
+# che cosa e' uscito davvero: la GUI li legge con /api/routing/log?since=N e
+# mostra solo i nuovi. Un deque da 120 voci e' un nastro di pochi secondi con
+# i valori continui a 20 Hz, e non cresce con la durata della scena.
+LOG_MAX = 120
 
 EMOTIONS = ("gioia", "tristezza", "rabbia", "paura", "fiducia", "disgusto", "sorpresa", "attese")
 
@@ -324,13 +331,15 @@ class OscOut:
         self.sent = 0
         self.last_error: str | None = None
 
-    def send(self, host: str, port: int, address: str, value: float) -> None:
+    def send(self, host: str, port: int, address: str, value: float) -> bool:
         try:
             self._sock.sendto(osc_message(address, value), (host, int(port)))
             self.sent += 1
             self.last_error = None
+            return True
         except Exception as exc:  # porta sbagliata, host irrisolvibile, rete
             self.last_error = f"{type(exc).__name__}: {exc}"
+            return False
 
     def close(self) -> None:
         try:
@@ -458,9 +467,16 @@ class Router:
         self.bindings = copy.deepcopy(DEFAULT_BINDINGS)
         self._last_sent: dict[str, float] = {}
         self._last_value: dict[str, float] = {}
+        # monitor dell'uscita: cosa e' stato mandato davvero, in ordine
+        self._log: deque = deque(maxlen=LOG_MAX)
+        self._log_seq = 0
+        self._errors: dict[str, str] = {}
         # stato del trigger degli accordi: cambia solo quando si manda un accordo
         self.note_seq = 0
         self.last_note: dict | None = None
+        # modalità reattiva: ultimo evento parola → MIDI partito davvero
+        self.trigger_seq = 0
+        self.last_trigger: dict | None = None
         self._note_emotion: str | None = None
         self._note_at = 0.0
         self._q: queue.Queue = queue.Queue(maxsize=2048)
@@ -557,16 +573,51 @@ class Router:
             "scenes": self.scenes,
             "active_scene": self.active_scene,
             "last_note": self.last_note,
-            "backends": {
-                "osc": {"available": True, "error": self.osc.last_error, "sent": self.osc.sent},
-                "midi": {
-                    "available": self.midi.available,
-                    "error": self.midi.last_error,
-                    "sent": self.midi.sent,
-                    "ports": self.midi.ports(),
-                    "open": self.midi.open_name,
-                },
+            "backends": self._backends(),
+        }
+
+    def _backends(self) -> dict:
+        return {
+            "osc": {"available": True, "error": self.osc.last_error, "sent": self.osc.sent},
+            "midi": {
+                "available": self.midi.available,
+                "error": self.midi.last_error,
+                "sent": self.midi.sent,
+                "ports": self.midi.ports(),
+                "open": self.midi.open_name,
             },
+        }
+
+    # ---------------------------------------------------------------- monitor
+    def _record(self, kind: str, **fields) -> None:
+        """Annota un messaggio uscito (o un errore): la GUI lo mostra."""
+        self._log_seq += 1
+        entry = {"seq": self._log_seq, "t": round(time.time(), 3), "kind": kind}
+        entry.update(fields)
+        self._log.append(entry)
+
+    def _check_error(self, kind: str, holder) -> None:
+        """Un errore nuovo (non ripetuto a ogni messaggio) finisce nel nastro."""
+        error = getattr(holder, "last_error", None)
+        if not error:
+            self._errors.pop(kind, None)
+            return
+        if self._errors.get(kind) == error:
+            return
+        self._errors[kind] = error
+        self._record("error", channel=kind, text=error)
+
+    def tail(self, since: int = 0, limit: int = LOG_MAX) -> dict:
+        """Messaggi con `seq > since`, piu' i totali: la GUI li consuma a poll."""
+        entries = [e for e in list(self._log) if e["seq"] > since]
+        now = time.time()
+        recent = sum(1 for e in list(self._log) if now - e["t"] <= 2.0)
+        return {
+            "seq": self._log_seq,
+            "entries": entries[-limit:],
+            "rate": round(recent / 2.0, 1),
+            "totals": {"osc": self.osc.sent, "midi": self.midi.sent},
+            "backends": self._backends(),
         }
 
     def test(self, signal_id: str) -> dict:
@@ -617,6 +668,53 @@ class Router:
         """Lascia subito tutto quello che sta suonando (serve con `latch`)."""
         self._push(("release",))
         return {"ok": True}
+
+    # ------------------------------------------------------------ reattivo
+    def fire(self, rule: dict, delay_ms: float | None = None) -> dict:
+        """Manda adesso l'azione di una regola parola → evento.
+
+        È il cuore della modalità reattiva: nessun segnale, nessuna soglia,
+        nessuna attesa della frase. Se la porta MIDI non è aperta lo dice, invece
+        di far finta di niente: in scena un evento che non parte deve vedersi.
+        """
+        action = dict(rule.get("action") or {})
+        if not self.midi.ready:
+            return {"ok": False, "error": "nessuna porta MIDI aperta (scegline una)"}
+        if action.get("kind") == "cc":
+            channel = int(action.get("channel") or 1) - 1
+            cc = int(action.get("cc") or 0)
+            value = int(action.get("value") or 0)
+            self._push(("cc", channel, cc, value))
+            detail = f"CC {cc} = {value} · canale {channel + 1}"
+        else:
+            notes = [int(n) for n in action.get("notes") or [] if 0 <= int(n) <= 127]
+            if not notes:
+                return {"ok": False, "error": "la regola non ha note da suonare"}
+            channel = int(action.get("channel") or 1) - 1
+            self._push(
+                (
+                    "notes",
+                    channel,
+                    tuple(notes),
+                    int(action.get("velocity") or 100),
+                    int(action.get("duration_ms") or 700),
+                    "replace",
+                    0,
+                )
+            )
+            detail = f"note {' '.join(str(n) for n in notes)} · canale {channel + 1}"
+        self.trigger_seq += 1
+        self.last_trigger = {
+            "seq": self.trigger_seq,
+            "id": str(rule.get("id") or ""),
+            "label": str(rule.get("label") or rule.get("id") or ""),
+            "text": str(rule.get("text") or ""),
+            "detail": detail,
+            "since_start_ms": round(delay_ms, 1) if isinstance(delay_ms, (int, float)) else None,
+            "at": round(time.time(), 3),
+        }
+        self._record("trigger", channel=detail, text=self.last_trigger["label"])
+        return {"ok": True, "trigger": self.last_trigger}
 
     # -------------------------------------------------------------- le scene
     def _load_scenes(self) -> None:
@@ -844,10 +942,21 @@ class Router:
                 kind = item[0]
                 if kind == "osc":
                     _, host, port, address, value = item
-                    self.osc.send(host, port, address, value)
+                    if self.osc.send(host, port, address, value):
+                        self._record(
+                            "osc",
+                            address=address,
+                            value=round(float(value), 4),
+                            host=host,
+                            port=int(port),
+                        )
+                    self._check_error("OSC", self.osc)
                 elif kind == "cc":
                     _, channel, cc, value = item
-                    self.midi.send_cc(channel, cc, value)
+                    if self.midi.ready:
+                        self.midi.send_cc(channel, cc, value)
+                        self._record("cc", channel=channel + 1, cc=cc, value=value)
+                    self._check_error("MIDI", self.midi)
                 elif kind == "release":
                     timeline = self._flush_timeline(timeline, float("inf"))
                 elif kind == "notes":
@@ -882,20 +991,34 @@ class Router:
         for index, note in enumerate(notes):
             offset = index * strum
             if offset <= 0:
-                self.midi.send_note_on(channel, note, velocity)
+                self._note_on(channel, note, velocity)
             else:
                 timeline.append((start + offset, "on", channel, note, velocity))
             timeline.append((release_at + offset, "off", channel, note, 0))
         timeline.sort()
         return timeline
 
+    def _note_on(self, channel: int, note: int, velocity: int) -> None:
+        if not self.midi.ready:
+            return
+        self.midi.send_note_on(channel, note, velocity)
+        self._record("on", channel=channel + 1, note=note, velocity=velocity)
+        self._check_error("MIDI", self.midi)
+
+    def _note_off(self, channel: int, note: int) -> None:
+        if not self.midi.ready:
+            return
+        self.midi.send_note_off(channel, note)
+        self._record("off", channel=channel + 1, note=note)
+        self._check_error("MIDI", self.midi)
+
     def _flush_timeline(self, timeline: list, now: float) -> list:
         while timeline and timeline[0][0] <= now:
             _, kind, channel, note, velocity = timeline.pop(0)
             if kind == "on":
-                self.midi.send_note_on(channel, note, velocity)
+                self._note_on(channel, note, velocity)
             else:
-                self.midi.send_note_off(channel, note)
+                self._note_off(channel, note)
         return timeline
 
     def close(self) -> None:

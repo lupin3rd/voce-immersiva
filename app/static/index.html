@@ -74,6 +74,29 @@
     <button class="btn" id="routeClose">chiudi</button>
   </header>
 
+  <details class="fold" id="modeFold" open>
+    <summary><span>modalità · parola → evento</span><span class="fold-tag" id="modeTag">analisi</span></summary>
+
+    <div class="mode-switch" role="group" aria-label="come produrre l'uscita">
+      <button class="btn mode-btn" data-mode="analisi" title="lessici, segnali, accordi sulla frase chiusa">analisi</button>
+      <button class="btn mode-btn" data-mode="reattivo" title="appena una parola viene riconosciuta, parte l'evento">reattivo</button>
+    </div>
+    <p class="out-hint" id="modeHint">—</p>
+
+    <label class="field chk wide">
+      <input type="checkbox" id="trigEnabled" />
+      <span>regole attive (parola → evento)</span>
+    </label>
+
+    <div class="trigger-rows" id="triggerRows"></div>
+
+    <div class="row">
+      <button class="btn" id="trigAdd" title="una regola nuova: parola, varianti e azione MIDI">+ regola</button>
+      <button class="btn" id="trigDefaults" title="rimetti le otto emozioni di partenza">emozioni</button>
+    </div>
+    <p class="out-hint" id="trigStatus">—</p>
+  </details>
+
   <div class="drawer-audio">
     <div class="drawer-audio-head">
       <span class="eyebrow">ingresso audio</span>
@@ -124,6 +147,25 @@
       <span>manda anche i parziali (non solo le frasi chiuse)</span>
     </label>
   </div>
+
+  <details class="fold" id="outFold" open>
+    <summary><span>uscita · cosa stiamo mandando</span><span class="fold-tag" id="outTag">0</span></summary>
+
+    <div class="out-head">
+      <p class="drawer-sub" id="outStats">—</p>
+      <div class="row">
+        <button class="btn" id="outPause" title="ferma il nastro (i messaggi continuano a partire)">pausa</button>
+        <button class="btn" id="outClear" title="svuota il nastro, non la coda di uscita">pulisci</button>
+      </div>
+    </div>
+
+    <ol class="out-log" id="outLog"></ol>
+    <p class="out-hint" id="outHint">
+      Ogni riga è un messaggio <b>partito davvero</b>, letto dal thread di uscita:
+      indirizzo OSC con il valore inviato, CC MIDI con canale e valore, note
+      on/off degli accordi, ed errori (porta chiusa, host irraggiungibile).
+    </p>
+  </details>
 
   <details class="fold" id="notesFold">
     <summary><span>accordo MIDI per emozione</span><span class="fold-tag" id="notesTag">off</span></summary>
