@@ -23,9 +23,16 @@ Tre scelte deliberate:
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import time
 import unicodedata
+from pathlib import Path
+
+from .paths import write_text_atomic
+
+log = logging.getLogger("voce.triggers")
 
 SCHEMA_VERSION = 1
 RULES_MAX = 60
@@ -261,3 +268,29 @@ def _find_last(words: list[str], phrases: tuple[tuple[str, ...], ...]) -> tuple[
                     best = (start, phrase)
                 break
     return best
+
+
+# ------------------------------------------------------------- persistenza
+def load_triggers(path: Path | None) -> dict:
+    """Regole parola → evento: dal file se c'è, altrimenti i default.
+
+    Un file illeggibile non deve impedire di andare in scena: si torna ai
+    default (le otto emozioni) e lo si scrive nel log.
+    """
+    if path is None or not path.exists():
+        return default_config()
+    try:
+        raw = json.loads(path.read_text("utf-8"))
+    except Exception as exc:
+        log.warning("regole illeggibili (%s): uso i default", exc)
+        return default_config()
+    return raw if isinstance(raw, dict) else default_config()
+
+
+def save_triggers(path: Path, config: dict) -> None:
+    """Scrittura atomica delle regole (un crash non lascia un JSON a meta')."""
+    payload = {"version": SCHEMA_VERSION, **config}
+    try:
+        write_text_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        log.warning("salvataggio regole fallito: %s", exc)

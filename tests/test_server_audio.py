@@ -128,7 +128,7 @@ def _fake_devices(monkeypatch) -> None:
     from app.audio_devices import InputDevice
 
     monkeypatch.setattr(
-        "app.server.list_input_devices",
+        "app.api.list_input_devices",
         lambda: [
             InputDevice(i, n, c, sr, 0, host, i == 0, key=f"{host}|{n}")
             for i, n, c, sr, host in _DEVICES
@@ -164,7 +164,7 @@ class _FakeProbe:
 
 def _fake_probe(monkeypatch, **kwargs) -> None:
     probe = _FakeProbe(**kwargs)
-    monkeypatch.setattr("app.server.probe_input_device_safe", lambda *a, **k: probe)
+    monkeypatch.setattr("app.api.probe_input_device_safe", lambda *a, **k: probe)
 
 
 def test_audio_switch_restarts_pipeline(monkeypatch) -> None:
@@ -278,14 +278,14 @@ def test_hw_device_refused_under_pipewire(monkeypatch) -> None:
     from app.audio_devices import InputDevice
 
     monkeypatch.setattr(
-        "app.server.list_input_devices",
+        "app.api.list_input_devices",
         lambda: [
             InputDevice(0, "FastTrack (hw:2,1)", 2, 44100, 0, "ALSA", False,
                         key="ALSA|FastTrack (hw:2,1)"),
             InputDevice(1, "default", 32, 44100, 0, "ALSA", True, key="ALSA|default"),
         ],
     )
-    monkeypatch.setattr("app.server.pipewire_active", lambda: True)
+    monkeypatch.setattr("app.api.pipewire_active", lambda: True)
     _fake_probe(monkeypatch)
     monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
     app = create_app(Config(), demo=False, outbound=False)
