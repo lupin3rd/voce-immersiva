@@ -754,6 +754,7 @@ body {
 .out-line.off .out-kind { color: var(--ink-faint); }
 .out-line.error { color: #e2685f; }
 .out-line.error .out-kind { color: #e2685f; }
+.out-line.gap { color: var(--ink-faint); font-style: italic; }
 .out-line.new { animation: out-in .35s ease-out; }
 @keyframes out-in {
   from { background: rgb(255 255 255 / .07); }

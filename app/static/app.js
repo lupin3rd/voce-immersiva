@@ -962,7 +962,7 @@ async function refreshPorts() {
 // Il nastro non indovina: legge quello che il thread di uscita ha spedito
 // davvero (OSC, CC, note on/off) e gli errori. Serve a rispondere in scena a
 // "lo sta mandando?" senza un sniffer di rete aperto di fianco.
-const OUT_KINDS = { osc: "OSC", cc: "CC", on: "NOTE", off: "OFF", error: "ERR" };
+const OUT_KINDS = { osc: "OSC", cc: "CC", on: "NOTE", off: "OFF", error: "ERR", gap: "…" };
 
 function outTime(t) {
   const d = new Date(Number(t) * 1000);
@@ -1038,6 +1038,17 @@ async function pollOutbound(reset = false) {
     if (seq < outbound.seq) {
       // il server e' ripartito: il suo nastro ricomincia da zero
       el.outLog.replaceChildren();
+    } else if (outbound.seq > 0) {
+      // in pausa il deque del server puo' aver ruotato: lo si dice invece di
+      // far credere che sia uscito tutto
+      const oldest = Number(data.oldest) || 0;
+      if (oldest > outbound.seq + 1) {
+        outLine({
+          kind: "gap",
+          t: Date.now() / 1000,
+          text: `${oldest - outbound.seq - 1} messaggi non mostrati (pausa lunga)`,
+        });
+      }
     }
     outbound.seq = seq;
     for (const entry of data.entries || []) outLine(entry);
@@ -1497,25 +1508,46 @@ function renderNotes() {
   const cfg = route.notes;
   if (!cfg) return;
   el.notesOn.checked = Boolean(cfg.enabled);
-  el.notesChannel.value = String(cfg.channel);
-  el.notesVelocity.value = String(cfg.velocity);
-  el.notesDuration.value = String(cfg.duration_ms);
-  el.notesInterval.value = String(cfg.min_interval_ms);
-  el.notesThreshold.value = String(cfg.threshold);
+  setInputValue(el.notesChannel, cfg.channel);
+  setInputValue(el.notesVelocity, cfg.velocity);
+  setInputValue(el.notesDuration, cfg.duration_ms);
+  setInputValue(el.notesInterval, cfg.min_interval_ms);
+  setInputValue(el.notesThreshold, cfg.threshold);
   el.notesVelocityMode.value = cfg.velocity_mode;
   el.notesSource.value = cfg.source;
   el.notesRetrigger.checked = Boolean(cfg.retrigger);
   el.notesOverlap.value = cfg.overlap || "replace";
-  el.notesTranspose.value = String(cfg.transpose || 0);
-  el.notesStrum.value = String(cfg.strum_ms || 0);
+  setInputValue(el.notesTranspose, cfg.transpose || 0);
+  setInputValue(el.notesStrum, cfg.strum_ms || 0);
   if (el.notesBehavTag) el.notesBehavTag.textContent = overlapLabel(cfg.overlap);
 
-  el.noteRows.replaceChildren();
-  for (const name of emotionNames()) {
-    const program = cfg.programs[name] || (cfg.programs[name] = { on: true, notes: [] });
-    el.noteRows.append(noteRow(name, program));
+  const names = emotionNames();
+  const rows = Array.from(el.noteRows.children);
+  const sameShape =
+    rows.length === names.length && rows.every((row, index) => row.dataset.emotion === names[index]);
+  if (sameShape) {
+    // riuso delle righe: ricrearle a ogni evento (es. cambio scena da un'altra
+    // finestra) farebbe perdere il focus a chi sta scrivendo
+    rows.forEach((row, index) => {
+      const program = cfg.programs[names[index]] || (cfg.programs[names[index]] = { on: true, notes: [] });
+      row._refresh(program);
+    });
+  } else {
+    el.noteRows.replaceChildren();
+    for (const name of names) {
+      const program = cfg.programs[name] || (cfg.programs[name] = { on: true, notes: [] });
+      const row = noteRow(name, program);
+      row._refresh(program);
+      el.noteRows.append(row);
+    }
   }
   renderNotesStatus();
+}
+
+function setInputValue(input, value) {
+  // non toccare il campo su cui l'utente sta scrivendo
+  if (!input || document.activeElement === input) return;
+  input.value = String(value);
 }
 
 function noteRow(name, program) {
@@ -1542,20 +1574,32 @@ function noteRow(name, program) {
   test.title = "suona questo accordo sulla porta MIDI aperta";
   test.addEventListener("click", () => testNotes(name));
 
-  const sync = () => label.classList.toggle("on", Boolean(program.on));
+  // il programma si rilegge da route.notes: un evento `scenes` sostituisce
+  // l'oggetto e i closure non devono scrivere nella copia vecchia
+  const current = () => {
+    if (!route.notes) return program;
+    return (route.notes.programs[name] ||= { on: true, notes: [] });
+  };
+  const sync = () => label.classList.toggle("on", Boolean(current().on));
   label.addEventListener("click", () => {
-    program.on = !program.on;
+    const p = current();
+    p.on = !p.on;
     sync();
     renderNotesStatus();
     queueSave();
   });
   notes.addEventListener("input", () => {
     const parsed = (notes.value.match(/\d+/g) || []).map(Number).filter((n) => n >= 0 && n <= 127);
-    program.notes = [...new Set(parsed)].slice(0, 8);
+    current().notes = [...new Set(parsed)].slice(0, 8);
     renderNotesStatus();
     queueSave();
   });
 
+  row._refresh = (next) => {
+    const p = route.notes?.programs?.[name] || next;
+    if (document.activeElement !== notes) notes.value = (p.notes || []).join(" ");
+    sync();
+  };
   sync();
   row.append(label, notes, test);
   return row;
