@@ -294,3 +294,22 @@ def test_hw_device_refused_under_pipewire(monkeypatch) -> None:
         assert res.status_code == 409
         assert "accesso diretto ALSA" in res.json()["error"]
         assert app.state.pipeline.restarts == []
+
+
+def test_audio_switch_failure_restores_the_previous_device(monkeypatch) -> None:
+    """Se il dispositivo nuovo non apre, la config torna a quello di prima."""
+    _fake_devices(monkeypatch)
+    _fake_probe(monkeypatch)
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        pipeline = app.state.pipeline
+        pipeline.config.input_device = "ALSA|Microfono interno"
+        pipeline.capture.state = "error"
+        pipeline.capture.error = "occupato"
+
+        res = client.post("/api/audio", json={"index": 3})
+        assert res.status_code == 500
+        assert pipeline.config.input_device == "ALSA|Microfono interno"
+        # dopo il fallimento si riprova il dispositivo precedente
+        assert pipeline.restarts[-1] == "ALSA|Microfono interno"

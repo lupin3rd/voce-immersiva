@@ -246,3 +246,22 @@ def test_tail_carries_totals_and_base_rate(monitor: Router) -> None:
     assert body["entries"] == []
     # i backend sono gli stessi dello snapshot: la GUI non deve chiedere altro
     assert body["backends"]["midi"]["open"] == "fake"
+
+
+def test_full_queue_never_drops_notes_or_release(monitor: Router) -> None:
+    """Regression: con la coda piena si scarta un continuo, mai una nota."""
+    import queue
+
+    monitor.close()  # ferma il thread: la coda non viene consumata
+    monitor._q = queue.Queue(maxsize=3)
+    monitor._push(("osc", "127.0.0.1", 9000, "/voce/a", 0.1))
+    monitor._push(("osc", "127.0.0.1", 9000, "/voce/b", 0.2))
+    monitor._push(("notes", 0, (60, 64), 100, 100, "replace", 0))
+    monitor._push(("release",))
+
+    kinds = []
+    while not monitor._q.empty():
+        kinds.append(monitor._q.get_nowait()[0])
+    assert "notes" in kinds
+    assert "release" in kinds
+    assert kinds.count("osc") == 1  # uno dei due continui e' stato scartato

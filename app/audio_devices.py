@@ -328,6 +328,8 @@ def probe_input_device_safe(target: int | str, timeout: float = 6.0) -> Probe:
         )
 
     try:
-        return queue.get_nowait()
+        # non get_nowait: dopo la join il feeder della coda puo' non aver
+        # ancora consegnato il risultato (falso "probe terminato senza risultato")
+        return queue.get(timeout=1.0)
     except Exception:
         return Probe(-1, False, [ProbeAttempt(0, 0, False, error="probe terminato senza risultato")])

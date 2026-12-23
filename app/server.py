@@ -15,6 +15,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -27,7 +28,7 @@ from .models import bundled as bundled_models
 from .models import catalogue as model_catalogue
 from .outbound import Router, extract
 from .outbound import default_path as default_routing_path
-from .paths import scenes_path, static_dir, triggers_path
+from .paths import scenes_path, static_dir, triggers_path, write_text_atomic
 from .pipeline import Config, Pipeline, run_demo
 from .settings import update as update_settings
 from .triggers import Engine as TriggerEngine
@@ -72,10 +73,30 @@ def save_triggers(path: Path, config: dict) -> None:
 
     payload = {"version": SCHEMA_VERSION, **config}
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", "utf-8")
+        write_text_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     except Exception as exc:
         log.warning("salvataggio regole fallito: %s", exc)
+
+
+def _same_origin(origin: str | None, host: str | None) -> bool:
+    """La connessione arriva dalla stessa origine che ha servito la GUI?
+
+    Senza controllo, qualsiasi pagina web aperta nel browser puo' collegarsi a
+    ws://127.0.0.1:8848/ws e leggere il trascritto (il WebSocket non e'
+    soggetto alla same-origin policy). I client non-browser non mandano
+    `Origin` e restano ammessi.
+    """
+    if not origin:
+        return True
+    if not host:
+        return False
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return parsed.netloc.lower() == host.lower()
 
 
 class Hub:
@@ -105,17 +126,53 @@ class Hub:
             pass
 
     async def broadcast(self, payload: dict) -> None:
+        """Manda a tutti i client in parallelo: uno lento non blocca gli altri."""
         if not self.clients:
             return
         message = json.dumps(payload, ensure_ascii=False)
-        dead = []
-        for ws in list(self.clients):
+        clients = list(self.clients)
+        results = await asyncio.gather(
+            *(self._send(ws, message) for ws in clients), return_exceptions=True
+        )
+        for ws, ok in zip(clients, results):
+            if ok is not True:
+                self.clients.discard(ws)
+
+    @staticmethod
+    async def _send(ws: WebSocket, message: str) -> bool:
+        try:
+            await asyncio.wait_for(ws.send_text(message), timeout=0.5)
+            return True
+        except Exception:
+            return False
+
+
+async def consume_events(h: Hub, handle) -> None:
+    """Ciclo unico degli eventi.
+
+    Se il consumer e' in ritardo, i parziali superati non servono: si tiene
+    l'ultimo (la GUI mostra comunque lo stato corrente) senza perdere gli
+    eventi discreti (finale, stato, rifiuto) che restano in ordine.
+    """
+    while True:
+        event = await h.queue.get()
+        batch = [event]
+        # dei parziali consecutivi gia' in coda basta l'ultimo: gli eventi
+        # discreti restano al loro posto e non si perdono
+        while batch[-1].get("type") == "partial":
             try:
-                await asyncio.wait_for(ws.send_text(message), timeout=1.0)
+                nxt = h.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if nxt.get("type") == "partial":
+                batch[-1] = nxt
+            else:
+                batch.append(nxt)
+        for item in batch:
+            try:
+                await handle(item)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.clients.discard(ws)
+                log.exception("errore nel ciclo eventi")
 
 
 def create_app(
@@ -201,12 +258,7 @@ def create_app(
     app.state.output_mode = output_mode if output_mode in OUTPUT_MODES else "analisi"
 
     async def _consume(h: Hub, an: Analyzer) -> None:
-        while True:
-            event = await h.queue.get()
-            try:
-                await _handle(h, an, event)
-            except Exception:
-                log.exception("errore nel ciclo eventi")
+        await consume_events(h, lambda event: _handle(h, an, event))
 
     async def _handle(h: Hub, an: Analyzer, event: dict) -> None:
         kind = event.get("type")
@@ -272,13 +324,11 @@ def create_app(
                 event["close_partial"] = True
                 triggers.reset()
             for rule in fired:
-                result = (
-                    router.fire(rule, delay_ms=event.get("since_start_ms"))
-                    if router is not None
-                    else {"ok": False}
-                )
-                if not result.get("ok"):
-                    log.warning("regola %s non partita: %s", rule["id"], result.get("error"))
+                if router is None:
+                    break
+                outcome = router.fire(rule, delay_ms=event.get("since_start_ms"))
+                if not outcome.get("ok"):
+                    log.warning("regola %s non partita: %s", rule["id"], outcome.get("error"))
             if fired and router is not None and router.last_trigger is not None:
                 await h.broadcast({"type": "trigger", **router.last_trigger})
         elif kind == "rejected":
@@ -294,6 +344,9 @@ def create_app(
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
+        if not _same_origin(ws.headers.get("origin"), ws.headers.get("host")):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         hub.clients.add(ws)
         await ws.send_text(
@@ -380,6 +433,12 @@ def create_app(
 
     @app.put("/api/triggers")
     async def put_triggers(payload: dict) -> JSONResponse:
+        # una lista di regole vuota e' legittima; la chiave mancante no: senza,
+        # un payload parziale cancellerebbe tutte le regole
+        if "rules" not in payload:
+            return JSONResponse(
+                {"ok": False, "error": "serve 'rules' (anche una lista vuota)"}, 400
+            )
         triggers.set_rules(payload)
         save_triggers(triggers_path(), triggers.snapshot())
         last = router.last_trigger if router is not None else None
@@ -660,13 +719,20 @@ def create_app(
                     "microfono sia sull'ingresso giusto (A o B)."
                 )
 
+        previous = pipeline.config.input_device
         try:
             started = await asyncio.to_thread(pipeline.restart_input, key)
         except Exception as exc:
+            pipeline.config.input_device = previous
             return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
 
         capture = pipeline.capture.status() if pipeline.capture is not None else None
         if capture is not None and capture["state"] == "error":
+            # il dispositivo nuovo non ha aperto: si riparte da quello di prima,
+            # altrimenti la config viva e quella salvata restano divergenti
+            pipeline.config.input_device = previous
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(pipeline.restart_input, previous)
             return JSONResponse(
                 {"ok": False, "error": f"cattura: {capture['error']}", "capture": capture}, 500
             )

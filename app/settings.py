@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 
-from .paths import user_data_dir
+from .paths import user_data_dir, write_text_atomic
+
+# trim, audio, modello e modalità arrivano da handler diversi: l'aggiornamento
+# load-modify-write va serializzato, altrimenti due scritture si perdono
+_LOCK = threading.Lock()
 
 
 def settings_path() -> Path:
@@ -26,12 +31,13 @@ def load() -> dict:
 
 def update(**changes) -> dict:
     """Aggiorna e salva; un errore di scrittura non deve rompere l'app."""
-    data = load()
-    data.update(changes)
-    try:
-        settings_path().write_text(
-            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-    except OSError:
-        pass
-    return data
+    with _LOCK:
+        data = load()
+        data.update(changes)
+        try:
+            write_text_atomic(
+                settings_path(), json.dumps(data, indent=2, ensure_ascii=False)
+            )
+        except OSError:
+            pass
+        return data

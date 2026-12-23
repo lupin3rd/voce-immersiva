@@ -148,6 +148,7 @@ class Pipeline:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._generation = 0
+        self._model_lock = threading.Lock()
         self._recorder = None
         self._executor = None
         self._last_partial = ""
@@ -196,13 +197,17 @@ class Pipeline:
             # RealtimeSTT registra come ERROR (con traceback) il fatto che il suo
             # motore faster-whisper non abbia un close(): e' un difetto noto della
             # libreria, non un guasto nostro, e sporca la chiusura in console.
-            # Resta visibile con --verbose.
+            # Resta visibile con --verbose, e il livello si ripristina dopo.
+            realtime_log = logging.getLogger("realtimestt")
+            saved_level = realtime_log.level
             if not logging.getLogger("voce").isEnabledFor(logging.DEBUG):
-                logging.getLogger("realtimestt").setLevel(logging.CRITICAL)
+                realtime_log.setLevel(logging.CRITICAL)
             try:
                 self._recorder.shutdown()
             except Exception:
                 pass
+            finally:
+                realtime_log.setLevel(saved_level)
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
             if self._thread.is_alive():
@@ -242,6 +247,17 @@ class Pipeline:
             self._set_state("error")
         return started
 
+    def _close_executor(self) -> None:
+        """Libera il modello vecchio: CTranslate2 tiene la RAM finche' vive."""
+        executor = self._executor
+        self._executor = None
+        close = getattr(executor, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                log.debug("chiusura dell'executor fallita", exc_info=True)
+
     def restart_model(self, model: str | None = None, realtime_model: str | None = None) -> None:
         """Ricarica il recognizer con un altro modello whisper.
 
@@ -249,23 +265,27 @@ class Pipeline:
         recognizer (e nel nostro executor), quindi si chiude tutto e si riapre.
         Il browser resta connesso e vede lo stato `loading` finche' il modello
         nuovo non e' caldo: nessun "sembra bloccato".
+
+        Il lock serializza due cambi ravvicinati (due POST /api/model): senza,
+        due thread potrebbero fermare e riavviare la pipeline a incrocio.
         """
-        if model:
-            self.config.model = model
-        if realtime_model:
-            self.config.realtime_model = realtime_model
-        self._model_change_pending = True
-        self._set_state("loading")
-        self.stop()
-        self._recorder = None
-        self._executor = None  # obbliga _build_recorder a ricostruirlo
-        self._last_partial = ""
-        self._last_final = ""
-        self._t_start = 0.0
-        self._t_stop = 0.0
-        self._partial_seen = False
-        self.ready = False
-        self.start()
+        with self._model_lock:
+            if model:
+                self.config.model = model
+            if realtime_model:
+                self.config.realtime_model = realtime_model
+            self._model_change_pending = True
+            self._set_state("loading")
+            self.stop()
+            self._recorder = None
+            self._close_executor()  # obbliga _build_recorder a ricostruirlo
+            self._last_partial = ""
+            self._last_final = ""
+            self._t_start = 0.0
+            self._t_stop = 0.0
+            self._partial_seen = False
+            self.ready = False
+            self.start()
 
     def _emit(self, event: dict) -> None:
         try:
@@ -419,7 +439,7 @@ class Pipeline:
         if (self.config.model, self.config.realtime_model) == good:
             return False
         self.config.model, self.config.realtime_model = good
-        self._executor = None  # butta via l'eventuale executor a meta'
+        self._close_executor()  # butta via l'eventuale executor a meta'
         self._emit(
             {
                 "type": "model_fallback",

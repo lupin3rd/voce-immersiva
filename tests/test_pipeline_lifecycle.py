@@ -237,3 +237,28 @@ def test_failed_model_reload_falls_back_to_the_last_good(monkeypatch) -> None:
     ready = [e for e in events if e["type"] == "model_ready"]
     assert ready and ready[-1]["model"] == "tiny"
     pipeline.stop()
+
+
+def test_restart_model_closes_the_old_executor(monkeypatch) -> None:
+    recorders: list[FakeRecorder] = []
+    pipeline, _captures = make_pipeline(monkeypatch, recorders)
+
+    class Executor:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    old = Executor()
+    pipeline._executor = old
+    pipeline.start()
+    wait_until(lambda: pipeline.state == "listening" and pipeline.ready)
+
+    pipeline.restart_model("small")
+    wait_until(lambda: len(recorders) == 2)
+    wait_until(lambda: pipeline.state == "listening")
+
+    assert old.closed == 1
+    assert pipeline._executor is None
+    pipeline.stop()

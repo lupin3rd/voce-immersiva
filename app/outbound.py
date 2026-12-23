@@ -33,6 +33,8 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from .paths import write_text_atomic
+
 log = logging.getLogger("voce.outbound")
 
 # Quanti messaggi tenere in memoria per il monitor della GUI. Serve a *vedere*
@@ -589,8 +591,7 @@ class Router:
             },
         }
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", "utf-8")
+            write_text_atomic(self.path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
         except Exception as exc:
             log.warning("salvataggio routing fallito: %s", exc)
 
@@ -804,8 +805,7 @@ class Router:
             "scenes": self.scenes,
         }
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", "utf-8")
+            write_text_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
         except Exception as exc:
             log.warning("salvataggio scene fallito: %s", exc)
 
@@ -965,15 +965,38 @@ class Router:
         return sent
 
     def _push(self, item: tuple) -> None:
+        """Accoda un messaggio per il thread di uscita.
+
+        Con la coda piena si scarta il messaggio continuo piu' vecchio (OSC o
+        CC di un segnale): per un valore continuo vale l'ultimo. I messaggi
+        discreti (note, release) non si scartano mai se c'e' un continuo da
+        buttare: una nota appesa nel synth in scena si sente.
+        """
         try:
             self._q.put_nowait(item)
+            return
         except queue.Full:
-            # la coda e' piena: per un segnale continuo l'ultimo valore e' quello
-            # che conta, quindi si scarta il piu' vecchio invece di bloccare
+            pass
+        keep: list[tuple] = []
+        dropped = False
+        while True:
             try:
-                self._q.get_nowait()
+                queued = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if not dropped and queued[0] in ("osc", "cc"):
+                dropped = True
+                continue
+            keep.append(queued)
+        for queued in keep:
+            try:
+                self._q.put_nowait(queued)
+            except queue.Full:
+                pass
+        if dropped or item[0] not in ("osc", "cc"):
+            try:
                 self._q.put_nowait(item)
-            except Exception:
+            except queue.Full:
                 pass
 
     def _run(self) -> None:
