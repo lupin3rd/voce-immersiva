@@ -27,6 +27,7 @@ from .models import catalogue as model_catalogue
 from .outbound import Router, extract
 from .paths import static_dir, triggers_path
 from .pipeline import Pipeline
+from .protocol import Event
 from .settings import update as update_settings
 from .triggers import Engine as TriggerEngine
 from .triggers import save_triggers
@@ -129,7 +130,7 @@ class Processor:
     def __init__(self, state: ServerState) -> None:
         self.state = state
 
-    async def handle(self, event: dict) -> None:
+    async def handle(self, event: Event) -> None:
         state = self.state
         h = state.hub
         an = state.analyzer

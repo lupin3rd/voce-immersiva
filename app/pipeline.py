@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from .asr import GateConfig, WhisperExecutor, judge, unknown_ratio
 from .audio_capture import AudioCapture
+from .protocol import Event
 
 log = logging.getLogger("voce.pipeline")
 
@@ -287,7 +288,7 @@ class Pipeline:
             self.ready = False
             self.start()
 
-    def _emit(self, event: dict) -> None:
+    def _emit(self, event: Event) -> None:
         try:
             self.emit(event)
         except Exception:  # pragma: no cover

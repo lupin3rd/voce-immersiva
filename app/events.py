@@ -10,8 +10,11 @@ import asyncio
 import json
 import logging
 from collections import deque
+from collections.abc import Awaitable, Callable
 
 from fastapi import WebSocket
+
+from .protocol import Event
 
 log = logging.getLogger("voce.server")
 HISTORY_MAX = 200
@@ -29,7 +32,7 @@ class Hub:
         self.chord_seq = 0
         self.loop: asyncio.AbstractEventLoop | None = None
 
-    def feed_threadsafe(self, event: dict) -> None:
+    def feed_threadsafe(self, event: Event) -> None:
         """Chiamata dai thread del recognizer.
 
         Durante la chiusura il loop viene chiuso mentre un thread sta ancora
@@ -43,7 +46,7 @@ class Hub:
         except RuntimeError:
             pass
 
-    async def broadcast(self, payload: dict) -> None:
+    async def broadcast(self, payload: Event | dict) -> None:
         """Manda a tutti i client in parallelo: uno lento non blocca gli altri."""
         if not self.clients:
             return
@@ -65,7 +68,7 @@ class Hub:
             return False
 
 
-async def consume_events(h: Hub, handle) -> None:
+async def consume_events(h: Hub, handle: Callable[[Event], Awaitable[None]]) -> None:
     """Ciclo unico degli eventi.
 
     Se il consumer e' in ritardo, i parziali superati non servono: si tiene
