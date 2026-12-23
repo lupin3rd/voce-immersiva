@@ -274,3 +274,90 @@ def test_scene_names_are_short(router) -> None:
 def test_scene_name_of_eight_characters_is_accepted(router) -> None:
     out, _fake, _tmp = router
     assert out.save_scene("12345678")["ok"] is True
+
+
+# --------------------------------------------------- persistenza senza perdite
+def test_edited_notes_survive_a_restart_without_saving_a_scene(tmp_path) -> None:
+    """Regression: le note modificate a mano venivano sovrascritte dalla scena.
+
+    `apply_scene` scriveva `active` in scenes.json; poi una modifica alle note
+    finiva solo in routing.json. Al riavvio la scena vecchia vinceva e la
+    modifica spariva.
+    """
+    path, scenes = tmp_path / "routing.json", tmp_path / "scenes.json"
+    first = Router(path=path, scenes_path=scenes)
+    first.midi = FakeMidi()
+    try:
+        first.apply_scene(SCENE_CHORDS)
+        edited = {**first.notes, "channel": 7, "enabled": True}
+        first.apply({"notes": edited})
+        assert first.active_scene is None
+        assert first.notes["channel"] == 7
+    finally:
+        first.close()
+
+    second = Router(path=path, scenes_path=scenes)
+    second.midi = FakeMidi()
+    try:
+        assert second.notes["channel"] == 7
+        assert second.notes["enabled"] is True
+        assert second.active_scene is None
+    finally:
+        second.close()
+
+
+def test_applied_scene_stays_active_after_a_restart(tmp_path) -> None:
+    path, scenes = tmp_path / "routing.json", tmp_path / "scenes.json"
+    first = Router(path=path, scenes_path=scenes)
+    first.midi = FakeMidi()
+    try:
+        first.apply_scene(SCENE_SINGLE)
+    finally:
+        first.close()
+
+    second = Router(path=path, scenes_path=scenes)
+    second.midi = FakeMidi()
+    try:
+        assert second.active_scene == SCENE_SINGLE
+        assert second.notes == second.scenes[SCENE_SINGLE]
+        assert second.notes["channel"] == 4
+    finally:
+        second.close()
+
+
+def test_updating_bindings_does_not_touch_notes_or_globals(router) -> None:
+    out, _fake, _tmp = router
+    out.notes["channel"] = 5
+    out.notes["enabled"] = True
+    out.globals["osc"]["port"] = 9100
+    binding = out.bindings["word.salience"]
+    binding["osc"]["on"] = True
+
+    out.apply({"bindings": {"word.salience": binding}})
+
+    assert out.notes["channel"] == 5
+    assert out.notes["enabled"] is True
+    assert out.globals["osc"]["port"] == 9100
+    assert out.bindings["word.salience"]["osc"]["on"] is True
+
+
+def test_malformed_sections_do_not_crash_apply(router) -> None:
+    """Il JSON arriva dall'esterno: una sezione del tipo sbagliato non deve 500."""
+    out, _fake, _tmp = router
+    before_notes = json.dumps(out.notes, sort_keys=True)
+    before_globals = json.dumps(out.globals, sort_keys=True)
+
+    for payload in ({"osc": "x"}, {"midi": 5}, {"bindings": "x"}, {"notes": 3}):
+        result = out.apply(payload)
+        assert isinstance(result, dict) and "bindings" in result  # nessuna eccezione
+
+    assert json.dumps(out.globals, sort_keys=True) == before_globals
+    assert json.dumps(out.notes, sort_keys=True) == before_notes
+
+
+def test_editing_only_notes_keeps_bindings(router) -> None:
+    out, _fake, _tmp = router
+    out.bindings["word.salience"]["midi"]["on"] = True
+    out.apply({"notes": {**out.notes, "channel": 6}})
+    assert out.bindings["word.salience"]["midi"]["on"] is True
+    assert out.notes["channel"] == 6

@@ -46,9 +46,18 @@ def unknown_ratio(text: str, lexicon, min_zipf: float = 2.5) -> float | None:
 
     Un testo allucinato e' pieno di non-parole; l'italiano vero, anche
     trascritto male, resta quasi sempre sotto il 10-15%.
+
+    Senza un lessico di frequenza caricato non si puo' giudicare: ritorna
+    None (non 1.0, che farebbe scartare ogni frase al gate).
     """
     tokens = TOKEN_RE.findall((text or "").lower())
-    if not tokens:
+    if not tokens or lexicon is None:
+        return None
+    if hasattr(lexicon, "load"):
+        lexicon.load()
+    form_zipf = getattr(lexicon, "form_zipf", None)
+    lemma_zipf = getattr(lexicon, "lemma_zipf", None)
+    if (form_zipf is not None or lemma_zipf is not None) and not form_zipf and not lemma_zipf:
         return None
     unknown = sum(1 for tok in tokens if (lexicon.zipf(tok) or 0.0) < min_zipf)
     return round(unknown / len(tokens), 3)
@@ -163,6 +172,10 @@ class WhisperExecutor:
             list(segments)  # la decodifica e' pigra: va consumata
         except Exception:  # pragma: no cover - solo riscaldamento
             pass
+
+    def close(self) -> None:
+        """Rilascia il modello: CTranslate2 libera la RAM quando l'oggetto sparisce."""
+        self.model = None
 
     def transcribe(
         self,

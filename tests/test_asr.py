@@ -92,3 +92,14 @@ def test_rms_of_silence_and_tone() -> None:
     assert _rms(np.zeros(1600, dtype=np.float32)) == 0.0
     assert _rms(np.array([], dtype=np.float32)) == 0.0
     assert _rms(np.full(1600, 0.5, dtype=np.float32)) == pytest.approx(0.5)
+
+
+def test_unknown_ratio_without_lexicons_is_unknown_not_all_unknown(tmp_path) -> None:
+    """Senza lessici caricati non si puo' dire che le parole sono implausibili."""
+    from app.lexicons import Lexicon
+
+    lex = Lexicon(tmp_path)  # cartella vuota: nessun TSV
+    assert unknown_ratio("il gatto mangia", lex) is None
+    # e il gate non scarta una frase solo per questo
+    ok, _ = judge("il gatto mangia", {**GOOD_META, "avg_logprob": -0.8}, GateConfig(), unknown=None)
+    assert ok

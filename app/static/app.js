@@ -1,26 +1,23 @@
 // GUI minimale: riceve eventi dal recognizer via WebSocket e disegna
 // trascrizione + profilo lessicale di ogni parola. Nessuna dipendenza.
+// Le funzioni pure (formattazione, nastro, note) stanno in logic.js.
 
-const HUES = {
-  gioia: 44,
-  tristezza: 212,
-  rabbia: 356,
-  paura: 276,
-  fiducia: 146,
-  disgusto: 86,
-  sorpresa: 190,
-  attese: 320,
-};
-const LABELS = {
-  gioia: "gioia",
-  tristezza: "tristezza",
-  rabbia: "rabbia",
-  paura: "paura",
-  fiducia: "fiducia",
-  disgusto: "disgusto",
-  sorpresa: "sorpresa",
-  attese: "attesa",
-};
+import {
+  HUES,
+  LABELS,
+  OUT_KINDS,
+  actionSummary,
+  fmt,
+  formatQuality,
+  modelOptionLabel,
+  notesToText,
+  outText,
+  outTime,
+  overlapLabel,
+  parseNotes,
+  setPath,
+  textToNotes,
+} from "./logic.js";
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -116,15 +113,12 @@ const state = {
   follow: true,
   selected: null, // {word, key}
   currentKey: null,
-  finals: [],
   latencies: [],
   metrics: {},
   count: 0,
 };
 
 // ---------------------------------------------------------------- helpers
-const fmt = (v, d = 2) => (v === null || v === undefined ? "—" : Number(v).toFixed(d));
-
 function setVar(node, name, value) {
   node.style.setProperty(name, value);
 }
@@ -268,17 +262,6 @@ function gauge(label, value, min, max) {
   return wrap;
 }
 
-function formatQuality(q) {
-  if (!q) return "";
-  const bits = [];
-  if (q.avg_logprob !== null && q.avg_logprob !== undefined) bits.push(`lp ${q.avg_logprob}`);
-  if (q.no_speech_prob !== null && q.no_speech_prob !== undefined) bits.push(`p_ns ${q.no_speech_prob}`);
-  if (q.compression_ratio !== null && q.compression_ratio !== undefined) bits.push(`cr ${q.compression_ratio}`);
-  if (q.unknown_ratio !== null && q.unknown_ratio !== undefined) bits.push(`voc ${q.unknown_ratio}`);
-  if (q.rms !== null && q.rms !== undefined) bits.push(`rms ${q.rms}`);
-  return bits.join(" · ");
-}
-
 function renderTiming(words) {
   el.sTiming.replaceChildren();
   const timed = (words || []).filter((w) => w.t && typeof w.t.delay_ms === "number");
@@ -403,7 +386,23 @@ function setState(name) {
 }
 
 // ------------------------------------------------------------------- flow
+// I parziali arrivano 5-20 volte al secondo: si disegna al massimo una volta
+// per frame (requestAnimationFrame), sempre con l'ultimo arrivato.
+let partialQueued = null;
+let partialRaf = 0;
+
 function onPartial(event) {
+  partialQueued = event;
+  if (partialRaf) return;
+  partialRaf = requestAnimationFrame(() => {
+    partialRaf = 0;
+    const pending = partialQueued;
+    partialQueued = null;
+    if (pending) renderPartial(pending);
+  });
+}
+
+function renderPartial(event) {
   state.currentKey = `p${event.seq}`;
   renderLine(el.live, event.words || [], state.currentKey, "line");
   renderAggregate(event.aggregate);
@@ -423,15 +422,23 @@ function onPartial(event) {
 }
 
 function onFinal(event) {
+  // un parziale in coda non deve ridisegnare il rigo live dopo che il finale
+  // l'ha appena svuotato
+  if (partialRaf) {
+    cancelAnimationFrame(partialRaf);
+    partialRaf = 0;
+    partialQueued = null;
+  }
   const words = event.words || [];
-  if (!words.length) return;
-  const key = `f${event.seq}`;
-  const box = document.createElement("div");
-  renderLine(box, words, key, "line hist");
-  el.history.append(box.firstChild);
-  while (el.history.children.length > 10) el.history.firstChild.remove();
+  if (words.length) {
+    const key = `f${event.seq}`;
+    const box = document.createElement("div");
+    renderLine(box, words, key, "line hist");
+    el.history.append(box.firstChild);
+    while (el.history.children.length > 10) el.history.firstChild.remove();
+  }
 
-  // la frase e' passata in cronologia: il rigo live si svuota
+  // la frase e' passata in cronologia: il rigo live si svuota comunque
   el.live.replaceChildren();
 
   renderAggregate(event.aggregate);
@@ -441,7 +448,7 @@ function onFinal(event) {
   routeValues(event.signals);
   pushLatency(event.final_ms);
 
-  if (state.follow) {
+  if (state.follow && words.length) {
     const know = words.filter((w) => w.known && w.emotion);
     if (know.length) renderWord(know[know.length - 1]);
   }
@@ -484,6 +491,13 @@ function onHello(msg) {
   onConfig(msg.config || {});
   (msg.history || []).forEach((ev) => onFinal(ev));
   if (msg.last_reject) onRejected(msg.last_reject);
+  // riconnessione: il server puo' essere ripartito con un'altra configurazione
+  if (route.open) {
+    loadRouting();
+    loadAudio();
+    loadModel();
+    loadTriggers();
+  }
 }
 
 function scrollEnd() {
@@ -550,6 +564,9 @@ function connect() {
         break;
       case "warning":
         if (el.audioStatus) el.audioStatus.textContent = `⚠ ${msg.message}`;
+        if (el.modelStatus && /modello/i.test(msg.message || "")) {
+          el.modelStatus.textContent = `⚠ ${msg.message}`;
+        }
         break;
       case "error":
         setState("error");
@@ -606,18 +623,6 @@ const GROUPS = [
   ["parola", "parola"],
   ["motore", "motore"],
 ];
-
-const getPath = (obj, path) => path.split(".").reduce((o, k) => (o == null ? o : o[k]), obj);
-function setPath(obj, path, value) {
-  const keys = path.split(".");
-  const last = keys.pop();
-  let node = obj;
-  for (const k of keys) {
-    if (node[k] === undefined || node[k] === null) node[k] = {};
-    node = node[k];
-  }
-  node[last] = value;
-}
 
 function routeActiveCount() {
   return Object.values(route.bindings).filter((b) => b.osc.on || b.midi.on).length;
@@ -930,29 +935,6 @@ async function refreshPorts() {
 // Il nastro non indovina: legge quello che il thread di uscita ha spedito
 // davvero (OSC, CC, note on/off) e gli errori. Serve a rispondere in scena a
 // "lo sta mandando?" senza un sniffer di rete aperto di fianco.
-const OUT_KINDS = { osc: "OSC", cc: "CC", on: "NOTE", off: "OFF", error: "ERR" };
-
-function outTime(t) {
-  const d = new Date(Number(t) * 1000);
-  const p = (n, w = 2) => String(n).padStart(w, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
-}
-
-function outText(e) {
-  switch (e.kind) {
-    case "osc":
-      return `${e.host}:${e.port} ${e.address} ${Number(e.value).toFixed(3)}`;
-    case "cc":
-      return `canale ${e.channel} · CC ${e.cc} = ${e.value}`;
-    case "on":
-      return `canale ${e.channel} · nota ${e.note} on · v${e.velocity}`;
-    case "off":
-      return `canale ${e.channel} · nota ${e.note} off`;
-    default:
-      return `${e.channel ? `${e.channel}: ` : ""}${e.text || ""}`;
-  }
-}
-
 function outLine(e) {
   const li = document.createElement("li");
   li.className = `out-line ${e.kind}`;
@@ -1006,10 +988,19 @@ async function pollOutbound(reset = false) {
     if (seq < outbound.seq) {
       // il server e' ripartito: il suo nastro ricomincia da zero
       el.outLog.replaceChildren();
-      outbound.seq = 0;
-    } else {
-      outbound.seq = seq;
+    } else if (outbound.seq > 0) {
+      // in pausa il deque del server puo' aver ruotato: lo si dice invece di
+      // far credere che sia uscito tutto
+      const oldest = Number(data.oldest) || 0;
+      if (oldest > outbound.seq + 1) {
+        outLine({
+          kind: "gap",
+          t: Date.now() / 1000,
+          text: `${oldest - outbound.seq - 1} messaggi non mostrati (pausa lunga)`,
+        });
+      }
     }
+    outbound.seq = seq;
     for (const entry of data.entries || []) outLine(entry);
     renderOutStats(data);
   } catch (err) {
@@ -1100,38 +1091,23 @@ function queueTrigSave() {
 }
 
 async function saveTriggers() {
+  // una regola senza parole e' una bozza: il server la scarta (per progetto),
+  // quindi non si manda e resta locale finche' non si scrive la parola
+  const ready = route.triggers.rules.filter((r) => (r.words || []).length > 0);
   try {
     const res = await fetch("/api/triggers", {
       method: "PUT",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled: route.triggers.enabled, rules: route.triggers.rules }),
+      body: JSON.stringify({ enabled: route.triggers.enabled, rules: ready }),
     });
     const data = await res.json();
     el.trigStatus.textContent = data.ok
-      ? `${route.triggers.rules.length} regole · ${route.triggers.enabled ? "attive" : "spente"}`
+      ? `${ready.length} regole · ${route.triggers.enabled ? "attive" : "spente"}`
       : `non salvate: ${data.error || "errore"}`;
   } catch (err) {
     el.trigStatus.textContent = `non salvate: ${err}`;
   }
-}
-
-function notesToText(notes) {
-  return (notes || []).join(" ");
-}
-
-function textToNotes(text) {
-  return (text.match(/\d+/g) || [])
-    .map((n) => Number(n))
-    .filter((n) => n >= 0 && n <= 127)
-    .slice(0, 8);
-}
-
-function actionSummary(action) {
-  if (!action) return "—";
-  if (action.kind === "cc") return `CC ${action.cc} = ${action.value} · ch${action.channel}`;
-  const notes = (action.notes || []).join(" ");
-  return `${notes || "nessuna nota"} · ch${action.channel}`;
 }
 
 function triggerRow(rule, index) {
@@ -1395,12 +1371,6 @@ async function loadModel() {
   }
 }
 
-function modelOptionLabel(item) {
-  if (!item.bundled) return `${item.id} · da scaricare`;
-  const size = item.bytes ? ` · ${Math.round(item.bytes / 1e6)} MB` : "";
-  return `${item.id} · a bordo${size}`;
-}
-
 function fillModelSelect(select, current) {
   if (!select) return;
   select.replaceChildren();
@@ -1464,25 +1434,46 @@ function renderNotes() {
   const cfg = route.notes;
   if (!cfg) return;
   el.notesOn.checked = Boolean(cfg.enabled);
-  el.notesChannel.value = String(cfg.channel);
-  el.notesVelocity.value = String(cfg.velocity);
-  el.notesDuration.value = String(cfg.duration_ms);
-  el.notesInterval.value = String(cfg.min_interval_ms);
-  el.notesThreshold.value = String(cfg.threshold);
+  setInputValue(el.notesChannel, cfg.channel);
+  setInputValue(el.notesVelocity, cfg.velocity);
+  setInputValue(el.notesDuration, cfg.duration_ms);
+  setInputValue(el.notesInterval, cfg.min_interval_ms);
+  setInputValue(el.notesThreshold, cfg.threshold);
   el.notesVelocityMode.value = cfg.velocity_mode;
   el.notesSource.value = cfg.source;
   el.notesRetrigger.checked = Boolean(cfg.retrigger);
   el.notesOverlap.value = cfg.overlap || "replace";
-  el.notesTranspose.value = String(cfg.transpose || 0);
-  el.notesStrum.value = String(cfg.strum_ms || 0);
+  setInputValue(el.notesTranspose, cfg.transpose || 0);
+  setInputValue(el.notesStrum, cfg.strum_ms || 0);
   if (el.notesBehavTag) el.notesBehavTag.textContent = overlapLabel(cfg.overlap);
 
-  el.noteRows.replaceChildren();
-  for (const name of emotionNames()) {
-    const program = cfg.programs[name] || (cfg.programs[name] = { on: true, notes: [] });
-    el.noteRows.append(noteRow(name, program));
+  const names = emotionNames();
+  const rows = Array.from(el.noteRows.children);
+  const sameShape =
+    rows.length === names.length && rows.every((row, index) => row.dataset.emotion === names[index]);
+  if (sameShape) {
+    // riuso delle righe: ricrearle a ogni evento (es. cambio scena da un'altra
+    // finestra) farebbe perdere il focus a chi sta scrivendo
+    rows.forEach((row, index) => {
+      const program = cfg.programs[names[index]] || (cfg.programs[names[index]] = { on: true, notes: [] });
+      row._refresh(program);
+    });
+  } else {
+    el.noteRows.replaceChildren();
+    for (const name of names) {
+      const program = cfg.programs[name] || (cfg.programs[name] = { on: true, notes: [] });
+      const row = noteRow(name, program);
+      row._refresh(program);
+      el.noteRows.append(row);
+    }
   }
   renderNotesStatus();
+}
+
+function setInputValue(input, value) {
+  // non toccare il campo su cui l'utente sta scrivendo
+  if (!input || document.activeElement === input) return;
+  input.value = String(value);
 }
 
 function noteRow(name, program) {
@@ -1509,27 +1500,34 @@ function noteRow(name, program) {
   test.title = "suona questo accordo sulla porta MIDI aperta";
   test.addEventListener("click", () => testNotes(name));
 
-  const sync = () => label.classList.toggle("on", Boolean(program.on));
+  // il programma si rilegge da route.notes: un evento `scenes` sostituisce
+  // l'oggetto e i closure non devono scrivere nella copia vecchia
+  const current = () => {
+    if (!route.notes) return program;
+    return (route.notes.programs[name] ||= { on: true, notes: [] });
+  };
+  const sync = () => label.classList.toggle("on", Boolean(current().on));
   label.addEventListener("click", () => {
-    program.on = !program.on;
+    const p = current();
+    p.on = !p.on;
     sync();
     renderNotesStatus();
     queueSave();
   });
   notes.addEventListener("input", () => {
-    const parsed = (notes.value.match(/\d+/g) || []).map(Number).filter((n) => n >= 0 && n <= 127);
-    program.notes = [...new Set(parsed)].slice(0, 8);
+    current().notes = parseNotes(notes.value);
     renderNotesStatus();
     queueSave();
   });
 
+  row._refresh = (next) => {
+    const p = route.notes?.programs?.[name] || next;
+    if (document.activeElement !== notes) notes.value = (p.notes || []).join(" ");
+    sync();
+  };
   sync();
   row.append(label, notes, test);
   return row;
-}
-
-function overlapLabel(mode) {
-  return { replace: "sostituisci", add: "aggiungi", latch: "latch" }[mode] || "sostituisci";
 }
 
 async function releaseNotes() {
@@ -1744,14 +1742,15 @@ function routeValues(signals, force = false) {
   if (!route.loaded || (!signals && !force)) return;
   for (const [id, entry] of route.rows) {
     const v = route.values[id];
-    if (v === null || v === undefined) {
-      entry.value.textContent = "—";
-      entry.value.classList.add("none");
-      continue;
-    }
-    entry.value.classList.remove("none");
-    entry.value.textContent =
-      Number(v).toFixed(entry.signal.digits ?? 2) + (entry.signal.unit ? ` ${entry.signal.unit}` : "");
+    const empty = v === null || v === undefined;
+    const text = empty
+      ? "—"
+      : Number(v).toFixed(entry.signal.digits ?? 2) +
+        (entry.signal.unit ? ` ${entry.signal.unit}` : "");
+    if (entry.shown === text) continue; // niente scritture DOM inutili
+    entry.shown = text;
+    entry.value.textContent = text;
+    entry.value.classList.toggle("none", empty);
   }
 }
 

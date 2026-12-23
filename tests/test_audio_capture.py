@@ -121,3 +121,58 @@ def test_trim_is_clamped() -> None:
 @pytest.mark.parametrize(("rms", "expected"), [(1.0, 0.0), (0.5, -6.0), (0.0, -60.0)])
 def test_dbfs(rms: float, expected: float) -> None:
     assert dbfs(rms) == pytest.approx(expected, abs=0.1)
+
+
+def test_start_timeout_returns_false_and_marks_error(monkeypatch) -> None:
+    import threading
+
+    capture = AudioCapture(lambda s, r: None, pyaudio_module=FakePyAudioModule())
+    release = threading.Event()
+
+    def slow_open(pa, module, device):
+        release.wait(timeout=0.3)
+        raise RuntimeError("mai aperto")
+
+    monkeypatch.setattr(capture, "_open", slow_open)
+    assert capture.start("ALSA|Fake", timeout=0.05) is False
+    assert capture.status()["state"] == "error"
+    release.set()
+
+
+def test_old_generation_cannot_write_the_state() -> None:
+    capture = AudioCapture(lambda s, r: None, pyaudio_module=FakePyAudioModule())
+    capture._generation = 2
+    assert capture._set(1, state="error", error="vecchio") is False
+    assert capture.status()["state"] == "stopped"
+    assert capture._set(2, state="running") is True
+    assert capture.status()["state"] == "running"
+
+
+def test_stream_is_closed_when_read_fails() -> None:
+    class BrokenStream(FakeStream):
+        def __init__(self, channels, rate) -> None:
+            super().__init__(channels, rate)
+            self.closed = False
+
+        def read(self, frames, exception_on_overflow=False) -> bytes:
+            raise OSError("device scollegato")
+
+        def close(self) -> None:
+            self.closed = True
+
+    class BrokenReadPyAudio(FakePyAudioModule):
+        def __init__(self) -> None:
+            super().__init__(ok_channels=(1, 2))
+            self.streams: list[BrokenStream] = []
+
+        def open(self, **kwargs):
+            stream = BrokenStream(kwargs["channels"], kwargs["rate"])
+            self.streams.append(stream)
+            return stream
+
+    module = BrokenReadPyAudio()
+    capture = AudioCapture(lambda s, r: None, pyaudio_module=module)
+    assert capture.start("ALSA|Fake", timeout=1.0) is False
+    assert capture.status()["state"] == "error"
+    assert module.streams
+    assert all(stream.closed for stream in module.streams)  # nessun device lasciato aperto

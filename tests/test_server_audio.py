@@ -128,7 +128,7 @@ def _fake_devices(monkeypatch) -> None:
     from app.audio_devices import InputDevice
 
     monkeypatch.setattr(
-        "app.server.list_input_devices",
+        "app.api.list_input_devices",
         lambda: [
             InputDevice(i, n, c, sr, 0, host, i == 0, key=f"{host}|{n}")
             for i, n, c, sr, host in _DEVICES
@@ -164,7 +164,7 @@ class _FakeProbe:
 
 def _fake_probe(monkeypatch, **kwargs) -> None:
     probe = _FakeProbe(**kwargs)
-    monkeypatch.setattr("app.server.probe_input_device_safe", lambda *a, **k: probe)
+    monkeypatch.setattr("app.api.probe_input_device_safe", lambda *a, **k: probe)
 
 
 def test_audio_switch_restarts_pipeline(monkeypatch) -> None:
@@ -278,14 +278,14 @@ def test_hw_device_refused_under_pipewire(monkeypatch) -> None:
     from app.audio_devices import InputDevice
 
     monkeypatch.setattr(
-        "app.server.list_input_devices",
+        "app.api.list_input_devices",
         lambda: [
             InputDevice(0, "FastTrack (hw:2,1)", 2, 44100, 0, "ALSA", False,
                         key="ALSA|FastTrack (hw:2,1)"),
             InputDevice(1, "default", 32, 44100, 0, "ALSA", True, key="ALSA|default"),
         ],
     )
-    monkeypatch.setattr("app.server.pipewire_active", lambda: True)
+    monkeypatch.setattr("app.api.pipewire_active", lambda: True)
     _fake_probe(monkeypatch)
     monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
     app = create_app(Config(), demo=False, outbound=False)
@@ -294,3 +294,37 @@ def test_hw_device_refused_under_pipewire(monkeypatch) -> None:
         assert res.status_code == 409
         assert "accesso diretto ALSA" in res.json()["error"]
         assert app.state.pipeline.restarts == []
+
+
+def test_audio_switch_failure_restores_the_previous_device(monkeypatch) -> None:
+    """Se il dispositivo nuovo non apre, la config torna a quello di prima."""
+    _fake_devices(monkeypatch)
+    _fake_probe(monkeypatch)
+    monkeypatch.setattr("app.server.Pipeline", _FakePipeline)
+    app = create_app(Config(), demo=False, outbound=False)
+    with TestClient(app) as client:
+        pipeline = app.state.pipeline
+        pipeline.config.input_device = "ALSA|Microfono interno"
+        pipeline.capture.state = "error"
+        pipeline.capture.error = "occupato"
+
+        res = client.post("/api/audio", json={"index": 3})
+        assert res.status_code == 500
+        assert pipeline.config.input_device == "ALSA|Microfono interno"
+        # dopo il fallimento si riprova il dispositivo precedente
+        assert pipeline.restarts[-1] == "ALSA|Microfono interno"
+
+
+def test_health_reports_the_live_model(demo_client: TestClient) -> None:
+    body = demo_client.get("/health").json()
+    assert body["model"] == "tiny"
+    assert body["realtime_model"] == "tiny"
+
+
+def test_gui_is_served_as_module_and_logic_is_reachable(demo_client: TestClient) -> None:
+    """Il browser deve poter caricare app.js come modulo ES e importare logic.js."""
+    page = demo_client.get("/")
+    assert 'type="module"' in page.text
+    logic = demo_client.get("/static/logic.js")
+    assert logic.status_code == 200
+    assert "export" in logic.text

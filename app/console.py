@@ -126,6 +126,9 @@ class Health:
     clients: int
     lexicons: dict
     output_mode: str = "analisi"
+    # modello vivo (dopo un cambio a caldo non e' quello di avvio)
+    model: str = ""
+    realtime_model: str = ""
 
     @property
     def warming(self) -> bool:
@@ -146,6 +149,8 @@ def probe(host: str, port: int) -> Health | None:
         clients=int(data.get("clients") or 0),
         lexicons=data.get("lexicons") or {},
         output_mode=data.get("output_mode") or "analisi",
+        model=str(data.get("model") or ""),
+        realtime_model=str(data.get("realtime_model") or ""),
     )
 
 
@@ -190,7 +195,9 @@ def status_block(app, config, host: str, port: int, health: Health) -> list[str]
         else:
             row("modalita'", "analisi · lessici e segnali", "attivo")
 
-    model = f"{config.model} · {config.device} · {config.compute_type}"
+    model_name = health.model or config.model
+    realtime = health.realtime_model or config.realtime_model
+    model = f"{model_name} / {realtime} · {config.device} · {config.compute_type}"
     if health.mode == "demo":
         row("modello", "non serve in demo")
     elif health.ready:

@@ -143,3 +143,60 @@ def test_in_analisi_il_parziale_porta_i_segnali(client: TestClient) -> None:
         partial = _first_partial(ws, lambda m: bool(m.get("signals")))
         assert partial is not None, "nessun parziale con segnali in modalità analisi"
         assert partial["signals"]
+
+
+def test_put_triggers_without_rules_is_refused(client: TestClient) -> None:
+    """Un payload parziale non deve cancellare tutte le regole."""
+    before = client.get("/api/triggers").json()
+    res = client.put("/api/triggers", json={"enabled": False})
+    assert res.status_code == 400
+    assert res.json()["ok"] is False
+    after = client.get("/api/triggers").json()
+    assert after["rules"] == before["rules"]
+    assert after["enabled"] is True
+
+
+def test_websocket_refuses_a_foreign_origin(client: TestClient) -> None:
+    """Una pagina web qualsiasi non deve poter leggere il trascritto."""
+    from starlette.websockets import WebSocketDisconnect
+
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+        "/ws", headers={"origin": "http://evil.example"}
+    ):
+        pass
+
+
+def test_websocket_accepts_the_gui_origin(client: TestClient) -> None:
+    with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:
+        assert ws.receive_json()["type"] == "hello"
+
+
+def test_consume_coalesces_stale_partials() -> None:
+    """Se il consumer e' in ritardo, dei parziali superati resta solo l'ultimo."""
+    import asyncio
+    import contextlib
+
+    from app.server import Hub, consume_events
+
+    async def scenario():
+        hub = Hub()
+        hub.queue.put_nowait({"type": "partial", "text": "a"})
+        hub.queue.put_nowait({"type": "partial", "text": "ab"})
+        hub.queue.put_nowait({"type": "state", "state": "listening"})
+        seen: list[tuple] = []
+
+        async def handle(item: dict) -> None:
+            seen.append((item.get("type"), item.get("text")))
+
+        task = asyncio.create_task(consume_events(hub, handle))
+        for _ in range(50):
+            if len(seen) >= 2:
+                break
+            await asyncio.sleep(0.001)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return seen
+
+    seen = asyncio.run(scenario())
+    assert seen == [("partial", "ab"), ("state", None)]

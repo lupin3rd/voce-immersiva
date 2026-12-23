@@ -25,3 +25,6 @@ release/
 # PDF generati dalla documentazione (la guida e' versionata: si condivide)
 docs/*.pdf
 !docs/guida-applicazione.pdf
+
+# node (solo test della GUI, nessuna dipendenza da installare)
+node_modules/
