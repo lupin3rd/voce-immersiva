@@ -321,14 +321,24 @@ microfono ──► RealtimeSTT (thread)
 
 | file | ruolo |
 |---|---|
+| `app/pipeline.py` | unico file che conosce RealtimeSTT; metriche di latenza; fallback modello; modalità demo |
 | `app/asr.py` | executor faster-whisper proprio: metriche di qualità + timing per parola + filtro |
-| `app/pipeline.py` | unico file che conosce RealtimeSTT; metriche di latenza; modalità demo |
+| `app/audio_capture.py` | cattura nel processo principale: livello, trim, cambio dispositivo a caldo |
+| `app/audio_devices.py` | elenco ingressi, chiavi stabili, probe con timeout in un processo figlio |
 | `app/lexicons.py` | caricamento lessici, lemmatizzazione, fallback morfologico, aggregati |
 | `app/text.py` | sillabe e tessitura consonantica (calcolate, nessun download) |
-| `app/server.py` | FastAPI + WebSocket + arricchimento eventi |
-| `app/outbound.py` | segnali instradabili, rimappatura, uscita OSC e MIDI |
+| `app/signals.py` | catalogo dei segnali instradabili, estrazione dal payload, rimappatura |
+| `app/transport.py` | codifica OSC e uscita MIDI (`mido` opzionale) |
+| `app/chords.py` | accordi per emozione e scene: default, sanificazione, emozione dominante |
+| `app/outbound.py` | Router: binding, accordi, scene, persistenza, monitor dell'uscita, coda |
+| `app/protocol.py` | contratto tipizzato degli eventi pipeline → server → GUI (`TypedDict`) |
+| `app/events.py` | Hub dei client WebSocket, coda eventi asyncio, coalescing dei parziali |
+| `app/api.py` | `ServerState`, endpoint HTTP/WebSocket, arricchimento eventi (`Processor`) |
+| `app/server.py` | composizione FastAPI e lifespan: carica lessici, avvia pipeline o demo, chiude |
+| `app/store.py` | lettura tollerante e scrittura atomica dei JSON di configurazione |
+| `app/triggers.py` | regole parola → evento della modalità reattiva (+ persistenza) |
 | `app/console.py` | console di regia: avvio in thread, blocco di stato, chiusura con un tasto |
-| `app/static/` | GUI (un HTML, un CSS, un JS) |
+| `app/static/` | GUI: `index.html`, `style.css`, `app.js` (modulo ES) + `logic.js` (funzioni pure) |
 | `scripts/fetch_resources.py` | scarica e normalizza i lessici in TSV compatti |
 | `scripts/test_outbound.py` | autotest di rimappatura, codifica OSC e routing (nessun hardware) |
 | `scripts/make_pdf.py` | converte la guida in PDF A4 con copertina, indice, numeri di pagina e segnalibri |
@@ -709,9 +719,14 @@ La logica pura (giudizio del filtro, lessici, fonologia, OSC, ciclo di vita del
 recorder) è coperta da test che **non richiedono microfono né modello**:
 
 ```bash
-.venv/bin/python -m pytest      # ~230 test, ~40 s (il grosso e' l'avvio dell'app nei test HTTP)
+.venv/bin/python -m pytest      # ~264 test, ~35 s (il grosso e' l'avvio dell'app nei test HTTP)
 .venv/bin/python -m ruff check app tests scripts
+node --test tests/js            # 10 test della logica pura della GUI (in alternativa: npm test)
 ```
+
+I test della GUI stanno in `tests/js/logic.test.mjs` e girano con Node senza
+dipendenze da installare: `tests/test_js_logic.py` li lancia dentro pytest (se
+`node` non c'è, quel test si salta).
 
 Per questo `app/asr.py` importa `RealtimeSTT` solo dentro `transcribe()` (i tipi
 restano sotto `TYPE_CHECKING`): i test non tirano dentro `torch`. La CI

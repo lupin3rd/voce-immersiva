@@ -13,7 +13,6 @@ Tre scelte deliberate:
 from __future__ import annotations
 
 import copy
-import json
 import logging
 import queue
 import threading
@@ -40,7 +39,6 @@ from .chords import (
     default_programs,
     default_scenes,
 )
-from .paths import write_text_atomic
 from .signals import (
     DEFAULT_BINDINGS,
     EMOTIONS,
@@ -58,6 +56,7 @@ from .signals import (
     extract,
     remap,
 )
+from .store import read_json, write_json
 from .transport import MidiOut, OscOut, _osc_pad, osc_message
 
 log = logging.getLogger("voce.outbound")
@@ -167,12 +166,8 @@ class Router:
 
     # ------------------------------------------------------------ persistenza
     def load(self) -> None:
-        if self.path is None or not self.path.exists():
-            return
-        try:
-            raw = json.loads(self.path.read_text("utf-8"))
-        except Exception as exc:
-            log.warning("routing illeggibile (%s): uso i default", exc)
+        raw = read_json(self.path, "routing")
+        if raw is None:
             return
         self._install(raw, save=False)
 
@@ -260,10 +255,7 @@ class Router:
                 sid: b for sid, b in self.bindings.items() if b != DEFAULT_BINDINGS[sid]
             },
         }
-        try:
-            write_text_atomic(self.path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-        except Exception as exc:
-            log.warning("salvataggio routing fallito: %s", exc)
+        write_json(self.path, payload, "routing")
 
     # ------------------------------------------------------------------ API
     def apply(self, raw: dict) -> dict:
@@ -445,26 +437,20 @@ class Router:
 
     # -------------------------------------------------------------- le scene
     def _load_scenes(self) -> None:
-        path = self.scenes_path
         file_active = None
-        if path is not None and path.exists():
-            try:
-                raw = json.loads(path.read_text("utf-8"))
-            except Exception as exc:
-                log.warning("scene illeggibili (%s): uso i default", exc)
-                raw = None
-            if isinstance(raw, dict):
-                _warn_if_newer(raw, "scene")
-                incoming = raw.get("scenes")
-                scenes: dict[str, dict] = {}
-                if isinstance(incoming, dict):
-                    for name, value in incoming.items():
-                        clean = str(name).strip()
-                        if clean:
-                            scenes[clean] = _sanitize_notes(value)
-                if scenes:
-                    self.scenes = scenes
-                file_active = raw.get("active")
+        raw = read_json(self.scenes_path, "scene")
+        if raw is not None:
+            _warn_if_newer(raw, "scene")
+            incoming = raw.get("scenes")
+            scenes: dict[str, dict] = {}
+            if isinstance(incoming, dict):
+                for name, value in incoming.items():
+                    clean = str(name).strip()
+                    if clean:
+                        scenes[clean] = _sanitize_notes(value)
+            if scenes:
+                self.scenes = scenes
+            file_active = raw.get("active")
         self._scenes_loaded = True
         if not self._notes_from_file:
             # il routing non porta note: vale la scena attiva del file scene
@@ -477,17 +463,12 @@ class Router:
 
     def _save_scenes(self) -> None:
         path = self.scenes_path
-        if path is None:
-            return
         payload = {
             "version": 1,
             "active": self.active_scene,
             "scenes": self.scenes,
         }
-        try:
-            write_text_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-        except Exception as exc:
-            log.warning("salvataggio scene fallito: %s", exc)
+        write_json(path, payload, "scene")
 
     def save_scene(self, name: str, notes: dict | None = None) -> dict:
         """Salva la configurazione accordi corrente (o quella passata) come scena."""
