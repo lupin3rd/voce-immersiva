@@ -205,3 +205,35 @@ def test_restart_model_keeps_the_microphone_choice(monkeypatch) -> None:
     assert pipeline.config.input_device == "ALSA|Scarlett 2i2 USB"
     assert captures[1].starts == ["ALSA|Scarlett 2i2 USB"]
     pipeline.stop()
+
+
+def test_failed_model_reload_falls_back_to_the_last_good(monkeypatch) -> None:
+    """Un modello nuovo che non carica non deve lasciare l'app in errore."""
+    recorders: list[FakeRecorder] = []
+    pipeline, _captures = make_pipeline(monkeypatch, recorders)
+    pipeline.start()
+    wait_until(lambda: pipeline.state == "listening" and pipeline.ready)
+
+    def flaky_build(self):
+        if self.config.model == "rotto":
+            raise RuntimeError("modello inesistente")
+        recorder = FakeRecorder()
+        recorders.append(recorder)
+        return recorder
+
+    monkeypatch.setattr(Pipeline, "_build_recorder", flaky_build)
+    events: list[dict] = []
+    pipeline.emit = events.append
+
+    pipeline.restart_model("rotto")
+    wait_until(lambda: pipeline.state == "listening" and pipeline.ready)
+
+    assert pipeline.config.model == "tiny"
+    assert pipeline.config.realtime_model == "tiny"
+    assert len(recorders) == 2  # originale + ripartenza col modello buono
+    types = [e["type"] for e in events]
+    assert "error" in types
+    assert "model_fallback" in types
+    ready = [e for e in events if e["type"] == "model_ready"]
+    assert ready and ready[-1]["model"] == "tiny"
+    pipeline.stop()

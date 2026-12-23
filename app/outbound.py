@@ -41,6 +41,9 @@ log = logging.getLogger("voce.outbound")
 # i valori continui a 20 Hz, e non cresce con la durata della scena.
 LOG_MAX = 120
 
+# sentinella: "la chiave non c'era nel payload" (distinta da un valore nullo)
+_UNSET = object()
+
 EMOTIONS = ("gioia", "tristezza", "rabbia", "paura", "fiducia", "disgusto", "sorpresa", "attese")
 
 # Tutte le norme nel nostro ANEW-It normalizzato stanno su una scala 1..9
@@ -465,6 +468,11 @@ class Router:
         self.globals = default_globals()
         self.notes = default_notes()
         self.bindings = copy.deepcopy(DEFAULT_BINDINGS)
+        # da dove vengono le note correnti: se il routing le porta, sono loro
+        # l'autorita' e la scena attiva si deduce (non si sovrascrive al riavvio)
+        self._notes_from_file = False
+        self._explicit_active: object = _UNSET
+        self._scenes_loaded = False
         self._last_sent: dict[str, float] = {}
         self._last_value: dict[str, float] = {}
         # monitor dell'uscita: cosa e' stato mandato davvero, in ordine
@@ -498,37 +506,74 @@ class Router:
         self._install(raw, save=False)
 
     def _install(self, raw: dict, *, save: bool) -> None:
-        globals_ = default_globals()
+        """Installa un payload parziale: le sezioni assenti restano com'erano."""
+        raw = raw if isinstance(raw, dict) else {}
+        globals_ = copy.deepcopy(self.globals)
         for section in ("osc", "midi"):
-            for key, value in (raw.get(section) or {}).items():
+            incoming = raw.get(section)
+            if not isinstance(incoming, dict):
+                continue
+            for key, value in incoming.items():
                 if key in globals_[section]:
                     globals_[section][key] = value
         if isinstance(raw.get("send_partials"), bool):
             globals_["send_partials"] = raw["send_partials"]
 
-        bindings = copy.deepcopy(DEFAULT_BINDINGS)
-        for sid, incoming in (raw.get("bindings") or {}).items():
-            if sid not in bindings or not isinstance(incoming, dict):
-                continue
-            merged = bindings[sid]
-            for section in ("source", "osc", "midi"):
-                if isinstance(incoming.get(section), dict):
-                    for key, value in incoming[section].items():
-                        if key in merged[section]:
-                            merged[section][key] = value
-            if isinstance(incoming.get("rate_hz"), (int, float)):
-                merged["rate_hz"] = float(incoming["rate_hz"])
+        if "bindings" in raw:
+            bindings = copy.deepcopy(DEFAULT_BINDINGS)
+            incoming_bindings = raw.get("bindings")
+            if isinstance(incoming_bindings, dict):
+                for sid, incoming in incoming_bindings.items():
+                    if sid not in bindings or not isinstance(incoming, dict):
+                        continue
+                    merged = bindings[sid]
+                    for section in ("source", "osc", "midi"):
+                        block = incoming.get(section)
+                        if isinstance(block, dict):
+                            for key, value in block.items():
+                                if key in merged[section]:
+                                    merged[section][key] = value
+                    if isinstance(incoming.get("rate_hz"), (int, float)):
+                        merged["rate_hz"] = float(incoming["rate_hz"])
+            self.bindings = {sid: _sanitize(sid, b) for sid, b in bindings.items()}
 
-        self.bindings = {sid: _sanitize(sid, b) for sid, b in bindings.items()}
         self.globals = _sanitize_globals(globals_)
-        self.notes = _sanitize_notes(raw.get("notes"))
-        # una modifica a mano esce dalla scena: l'etichetta non deve mentire
-        active = self.scenes.get(self.active_scene or "")
-        if active is not None and active != self.notes:
-            self.active_scene = None
+
+        notes_given = "notes" in raw
+        if notes_given:
+            self.notes = _sanitize_notes(raw.get("notes"))
+        self._notes_from_file = notes_given
+        self._explicit_active = raw.get("active") if "active" in raw else _UNSET
+
         self.midi.open(self.globals["midi"]["port"] or None)
+        if self._scenes_loaded:
+            self._apply_active(notes_given)
         if save:
             self.save()
+
+    def _apply_active(self, notes_given: bool) -> None:
+        """Allinea l'etichetta della scena alle note che ci sono davvero.
+
+        Una modifica a mano esce dalla scena (`active_scene = None`); una scena
+        dichiarata vale solo se le note sono le sue. Cosi' al riavvio le note
+        salvate in routing.json non vengono sovrascritte dalla scena vecchia.
+        """
+        explicit = self._explicit_active
+        if notes_given:
+            if (
+                isinstance(explicit, str)
+                and explicit in self.scenes
+                and self.scenes[explicit] == self.notes
+            ):
+                self.active_scene = explicit
+            else:
+                self.active_scene = next(
+                    (name for name, scene in self.scenes.items() if scene == self.notes),
+                    None,
+                )
+        elif isinstance(explicit, str) and explicit in self.scenes:
+            self.active_scene = explicit
+            self.notes = _sanitize_notes(self.scenes[explicit])
 
     def save(self) -> None:
         if self.path is None:
@@ -536,6 +581,8 @@ class Router:
         payload = {
             "version": 1,
             **{k: v for k, v in self.globals.items()},
+            # la scena attiva vive qui: scenes.json puo' essere piu' vecchio
+            "active": self.active_scene,
             "notes": self.notes,
             "bindings": {
                 sid: b for sid, b in self.bindings.items() if b != DEFAULT_BINDINGS[sid]
@@ -719,28 +766,33 @@ class Router:
     # -------------------------------------------------------------- le scene
     def _load_scenes(self) -> None:
         path = self.scenes_path
-        if path is None or not path.exists():
-            return
-        try:
-            raw = json.loads(path.read_text("utf-8"))
-        except Exception as exc:
-            log.warning("scene illeggibili (%s): uso i default", exc)
-            return
-        if not isinstance(raw, dict):
-            return
-        incoming = raw.get("scenes")
-        scenes: dict[str, dict] = {}
-        if isinstance(incoming, dict):
-            for name, value in incoming.items():
-                clean = str(name).strip()
-                if clean:
-                    scenes[clean] = _sanitize_notes(value)
-        if scenes:
-            self.scenes = scenes
-        active = raw.get("active")
-        self.active_scene = active if isinstance(active, str) and active in self.scenes else None
-        if self.active_scene:
-            self.notes = _sanitize_notes(self.scenes[self.active_scene])
+        file_active = None
+        if path is not None and path.exists():
+            try:
+                raw = json.loads(path.read_text("utf-8"))
+            except Exception as exc:
+                log.warning("scene illeggibili (%s): uso i default", exc)
+                raw = None
+            if isinstance(raw, dict):
+                incoming = raw.get("scenes")
+                scenes: dict[str, dict] = {}
+                if isinstance(incoming, dict):
+                    for name, value in incoming.items():
+                        clean = str(name).strip()
+                        if clean:
+                            scenes[clean] = _sanitize_notes(value)
+                if scenes:
+                    self.scenes = scenes
+                file_active = raw.get("active")
+        self._scenes_loaded = True
+        if not self._notes_from_file:
+            # il routing non porta note: vale la scena attiva del file scene
+            self._explicit_active = file_active
+            if isinstance(file_active, str) and file_active in self.scenes:
+                self.active_scene = file_active
+                self.notes = _sanitize_notes(self.scenes[file_active])
+                return
+        self._apply_active(self._notes_from_file)
 
     def _save_scenes(self) -> None:
         path = self.scenes_path

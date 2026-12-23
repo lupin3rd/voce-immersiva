@@ -550,6 +550,9 @@ function connect() {
         break;
       case "warning":
         if (el.audioStatus) el.audioStatus.textContent = `⚠ ${msg.message}`;
+        if (el.modelStatus && /modello/i.test(msg.message || "")) {
+          el.modelStatus.textContent = `⚠ ${msg.message}`;
+        }
         break;
       case "error":
         setState("error");

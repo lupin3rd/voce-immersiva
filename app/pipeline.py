@@ -155,6 +155,10 @@ class Pipeline:
         self._t_start = 0.0
         self._t_stop = 0.0
         self._partial_seen = False
+        # ultima coppia di modelli che ha davvero caricato: se il cambio
+        # fallisce si torna qui invece di restare in errore per sempre
+        self._last_good_models: tuple[str, str] | None = None
+        self._model_change_pending = False
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -250,6 +254,7 @@ class Pipeline:
             self.config.model = model
         if realtime_model:
             self.config.realtime_model = realtime_model
+        self._model_change_pending = True
         self._set_state("loading")
         self.stop()
         self._recorder = None
@@ -325,20 +330,33 @@ class Pipeline:
 
     def _run(self, stop_event: threading.Event, generation: int) -> None:
         recorder = None
+        capture = None
         try:
             self._set_state("loading")
             recorder = self._build_recorder()
             if stop_event.is_set() or generation != self._generation:
                 return  # stop (o riavvio) richiesto durante il caricamento
+            self._last_good_models = (self.config.model, self.config.realtime_model)
+            if self._model_change_pending:
+                # il modello nuovo e' caricato: solo ora la scelta si puo' salvare
+                self._model_change_pending = False
+                self._emit(
+                    {
+                        "type": "model_ready",
+                        "model": self.config.model,
+                        "realtime_model": self.config.realtime_model,
+                    }
+                )
             self._recorder = recorder
-            self.capture = self._capture_factory(recorder.feed_audio)
-            self.capture.set_trim_db(self.config.trim_db)
-            started = self.capture.start(self.config.input_device)
+            capture = self._capture_factory(recorder.feed_audio)
+            self.capture = capture
+            capture.set_trim_db(self.config.trim_db)
+            started = capture.start(self.config.input_device)
             if not started and self.config.input_device is not None:
                 # il dispositivo salvato non c'è più (scheda scollegata): meglio
                 # partire dal predefinito che restare in errore
                 failed = self.config.input_device
-                status = self.capture.status()
+                status = capture.status()
                 log.warning(
                     "dispositivo salvato non disponibile (%s: %s); uso il predefinito",
                     failed,
@@ -354,12 +372,12 @@ class Pipeline:
                     }
                 )
                 self.config.input_device = None
-                started = self.capture.start(None)
+                started = capture.start(None)
             self.ready = True
             if started:
                 self._set_state("listening")
             else:
-                status = self.capture.status()
+                status = capture.status()
                 self._emit(
                     {"type": "error", "message": f"cattura: {status.get('error') or 'non avviata'}"}
                 )
@@ -370,11 +388,16 @@ class Pipeline:
             log.exception("pipeline interrotta")
             if generation == self._generation:
                 self._emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
-                self._set_state("error")
+                if self._fallback_model(type(exc).__name__, str(exc)):
+                    self.start()  # riparte col modello che funzionava
+                else:
+                    self._model_change_pending = False
+                    self._set_state("error")
         finally:
-            if self.capture is not None:
-                self.capture.stop()
-                self.capture = None
+            if capture is not None:
+                capture.stop()
+                if self.capture is capture:
+                    self.capture = None
             # il recorder appartiene a questo thread: chiuderlo qui copre anche
             # lo stop durante il caricamento, quando `_recorder` non era ancora
             # assegnato e stop() non poteva sbloccarlo
@@ -388,11 +411,35 @@ class Pipeline:
                 except Exception:
                     pass
 
+    def _fallback_model(self, error_name: str, error_text: str) -> bool:
+        """Il modello nuovo non carica: si torna all'ultima coppia che funzionava."""
+        good = self._last_good_models
+        if not self._model_change_pending or good is None:
+            return False
+        if (self.config.model, self.config.realtime_model) == good:
+            return False
+        self.config.model, self.config.realtime_model = good
+        self._executor = None  # butta via l'eventuale executor a meta'
+        self._emit(
+            {
+                "type": "model_fallback",
+                "model": good[0],
+                "realtime_model": good[1],
+                "message": (
+                    f"modello non caricato ({error_name}: {error_text}): "
+                    f"torno a {good[0]} / {good[1]}"
+                ),
+            }
+        )
+        return True
+
     # ------------------------------------------------------------ callbacks
     def _on_vad_start(self) -> None:
         self._t_start = time.monotonic()
         self._partial_seen = False
         self._last_partial = ""
+        # frase nuova: la stessa frase detta due volte deve uscire due volte
+        self._last_final = ""
         self._set_state("recording")
 
     def _on_vad_stop(self) -> None:

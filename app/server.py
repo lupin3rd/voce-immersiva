@@ -214,6 +214,32 @@ def create_app(
         event["seq"] = h.seq
         event["ts"] = round(time.time() * 1000)
 
+        # Il modello si salva SOLO quando ha caricato davvero (model_ready) o
+        # quando si e' tornati a quello che funzionava (model_fallback): un nome
+        # sbagliato non deve finire in settings.json e impedire il riavvio.
+        if kind in ("model_ready", "model_fallback"):
+            if pipeline is not None:
+                update_settings(
+                    model=pipeline.config.model,
+                    realtime_model=pipeline.config.realtime_model,
+                )
+            if kind == "model_fallback":
+                await h.broadcast(
+                    {
+                        "type": "warning",
+                        "message": event.get("message") or "modello non caricato",
+                        "seq": h.seq,
+                        "ts": event["ts"],
+                    }
+                )
+            event = {
+                "type": "config",
+                "config": config_payload(),
+                "seq": h.seq,
+                "ts": event["ts"],
+            }
+            kind = "config"
+
         # fine di una frase (o nuovo attacco di voce): le regole tornano
         # disponibili, altrimenti la seconda "rabbia" della scena non parte
         if kind == "state" and event.get("state") == "recording":
@@ -497,21 +523,32 @@ def create_app(
             if len(name) > 200:
                 return JSONResponse({"ok": False, "error": "nome del modello troppo lungo"}, 400)
 
+        previous = (pipeline.config.model, pipeline.config.realtime_model)
         if new_model:
             pipeline.config.model = new_model
         if new_realtime:
             pipeline.config.realtime_model = new_realtime
-        update_settings(
-            model=pipeline.config.model, realtime_model=pipeline.config.realtime_model
-        )
+        # niente update_settings qui: il salvataggio arriva da `model_ready`
+        # quando il recognizer ha caricato i pesi nuovi.
 
         def reload() -> None:
             try:
                 pipeline.restart_model()
             except Exception as exc:  # modello sbagliato, download fallito, GPU piena
                 log.exception("ricarica del modello fallita")
+                pipeline.config.model, pipeline.config.realtime_model = previous
                 hub.feed_threadsafe(
                     {"type": "error", "message": f"modello: {type(exc).__name__}: {exc}"}
+                )
+                hub.feed_threadsafe(
+                    {
+                        "type": "model_fallback",
+                        "model": previous[0],
+                        "realtime_model": previous[1],
+                        "message": (
+                            f"modello non caricato: torno a {previous[0]} / {previous[1]}"
+                        ),
+                    }
                 )
 
         threading.Thread(target=reload, name="model-reload", daemon=True).start()

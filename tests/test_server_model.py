@@ -4,6 +4,7 @@ Il cambio modello non deve mai lasciare la GUI appesa: si risponde subito e lo
 stato arriva dai messaggi `state`/`config`.
 """
 
+import json
 import time
 
 import pytest
@@ -192,3 +193,95 @@ def test_routing_log_shows_the_probe_that_left(routing_client: TestClient) -> No
     assert entries[-1]["address"] == "/voce/sentence/valence"
     assert entries[-1]["port"] == 9000
     assert routing_client.get("/api/routing/log?since=0").json()["totals"]["osc"] >= 1
+
+
+# --------------------------------------------------- cambio modello a caldo
+class FakePipeline:
+    """Pipeline finta: nessun recognizer né hardware, solo gli eventi del modello."""
+
+    emit_ready = True
+
+    def __init__(self, config, emit, lexicon=None) -> None:
+        self.config = config
+        self.emit = emit
+        self.ready = True
+        self.state = "listening"
+        self.capture = None
+        self.restarts = 0
+
+    def start(self) -> None:
+        self.state = "listening"
+
+    def stop(self, timeout: float = 8.0) -> None:
+        self.state = "stopped"
+
+    def restart_model(self, model=None, realtime_model=None) -> None:
+        self.restarts += 1
+        if self.config.model == "rotto":
+            raise RuntimeError("modello rotto")
+        if self.emit_ready:
+            self.emit(
+                {
+                    "type": "model_ready",
+                    "model": self.config.model,
+                    "realtime_model": self.config.realtime_model,
+                }
+            )
+
+
+@pytest.fixture()
+def live_client(tmp_path, monkeypatch):
+    from app import server
+
+    monkeypatch.setenv("VOCE_SETTINGS", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(server, "Pipeline", FakePipeline)
+    app = server.create_app(
+        Config(), demo=False, outbound=False, routing_path=tmp_path / "routing.json"
+    )
+    with TestClient(app) as client:
+        yield client, app, tmp_path
+
+
+def test_model_is_saved_only_after_it_is_ready(live_client) -> None:
+    client, app, tmp_path = live_client
+    app.state.pipeline.emit_ready = False
+    res = client.post("/api/model", json={"model": "small"})
+    assert res.json()["ok"] is True
+
+    time.sleep(0.1)
+    settings = tmp_path / "settings.json"
+    saved = json.loads(settings.read_text("utf-8")) if settings.exists() else {}
+    assert saved.get("model") != "small"  # non ancora caricato: non si salva
+    assert app.state.pipeline.config.model == "small"
+
+
+def test_successful_model_switch_is_persisted(live_client) -> None:
+    client, _app, tmp_path = live_client
+    res = client.post("/api/model", json={"model": "small"})
+    assert res.json()["ok"] is True
+
+    settings = tmp_path / "settings.json"
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if settings.exists() and json.loads(settings.read_text("utf-8")).get("model") == "small":
+            break
+        time.sleep(0.01)
+    saved = json.loads(settings.read_text("utf-8"))
+    assert saved["model"] == "small"
+    assert saved["realtime_model"] == "tiny"
+
+
+def test_failed_model_switch_is_not_saved_and_rolls_back(live_client) -> None:
+    client, app, tmp_path = live_client
+    res = client.post("/api/model", json={"model": "rotto"})
+    assert res.json()["ok"] is True  # la risposta è immediata
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and app.state.pipeline.config.model != "tiny":
+        time.sleep(0.01)
+    assert app.state.pipeline.config.model == "tiny"
+
+    time.sleep(0.05)
+    settings = tmp_path / "settings.json"
+    saved = json.loads(settings.read_text("utf-8")) if settings.exists() else {}
+    assert saved.get("model") != "rotto"
