@@ -31,8 +31,6 @@ import urllib.request
 import webbrowser
 from dataclasses import dataclass
 
-import uvicorn
-
 # Le librerie audio/modello colorano i propri messaggi con sequenze ANSI. In una
 # console di stato il colore non serve e una riga rossa sembra un guasto: le
 # togliamo solo quando l'uscita e' un terminale.
@@ -236,6 +234,9 @@ def status_block(app, config, host: str, port: int, health: Health) -> list[str]
 
 # ------------------------------------------------------------------- avvio
 def run(app, config, host: str, port: int, banner: list[str], *, open_browser: bool) -> int:
+    # import locale: il modulo si puo' importare (e testare) senza uvicorn
+    import uvicorn
+
     server = uvicorn.Server(
         uvicorn.Config(app, host=host, port=port, log_level="warning", lifespan="on")
     )
