@@ -1,6 +1,6 @@
 [project]
 name = "voce-immersiva"
-version = "0.1.0"
+version = "0.2.0"
 description = "Prototipo: trascrizione italiana in tempo reale + profilo lessicale/emotivo delle parole"
 requires-python = ">=3.11,<3.13"
 dependencies = [
