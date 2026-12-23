@@ -1,18 +1,10 @@
-"""Instradamento dei valori prodotti: OSC e MIDI.
-
-Ogni numero che il prototipo calcola (emozioni della frase, valenza, salienza
-della parola, ritardo, RTF...) e' un *segnale* con un id stabile. La GUI mostra
-una riga per segnale con due interruttori: OSC e MIDI. Acceso uno, acceso
-l'altro, o entrambi.
+"""Instradamento dei valori prodotti: Router, accordi e scene.
 
 Tre scelte deliberate:
 
-1. **Nessuna dipendenza obbligatoria.** OSC e' codificato a mano (sono ~20 righe:
-   stringa padded a 4 byte + typetag `,f` + float32 big-endian). MIDI usa `mido`
-   se c'e'; se manca, l'app parte lo stesso e la GUI dice cosa installare.
+1. **Nessuna dipendenza obbligatoria.** OSC e MIDI vivono in transport.py.
 2. **Rimappatura dichiarata, non implicita.** Ogni binding porta con se' il
-   range sorgente (es. valenza 1..9) e il range destinazione (MIDI 1..127,
-   OSC 0..1). Il valore e' tagliato agli estremi, non wrappato.
+   range sorgente e il range destinazione: il valore e' tagliato agli estremi.
 3. **Il traffico non blocca il loop degli eventi.** I messaggi finiscono in una
    coda consumata da un thread dedicato: una porta MIDI lenta non rallenta la
    trascrizione. La coda e' corta e per i valori continui vale l'ultimo.
@@ -25,22 +17,52 @@ import json
 import logging
 import math
 import queue
-import socket
-import struct
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
 from pathlib import Path
 
 from .paths import write_text_atomic
+from .signals import (
+    DEFAULT_BINDINGS,
+    EMOTIONS,
+    NORMS,
+    SIGNAL_BY_ID,
+    SIGNALS,
+    Signal,
+    _get,
+    _slug,
+    default_binding,
+    default_cc,
+    default_globals,
+    extract,
+    remap,
+)
+from .transport import MidiOut, OscOut, _osc_pad, osc_message
 
 log = logging.getLogger("voce.outbound")
 
-# Quanti messaggi tenere in memoria per il monitor della GUI. Serve a *vedere*
-# che cosa e' uscito davvero: la GUI li legge con /api/routing/log?since=N e
-# mostra solo i nuovi. Un deque da 120 voci e' un nastro di pochi secondi con
-# i valori continui a 20 Hz, e non cresce con la durata della scena.
+# nomi importati per compatibilita' (server, test, scripts)
+__all__ = [
+    "DEFAULT_BINDINGS",
+    "EMOTIONS",
+    "NORMS",
+    "SIGNALS",
+    "SIGNAL_BY_ID",
+    "MidiOut",
+    "OscOut",
+    "Signal",
+    "_get",
+    "_osc_pad",
+    "_slug",
+    "default_binding",
+    "default_cc",
+    "default_globals",
+    "extract",
+    "osc_message",
+    "remap",
+]
+
 LOG_MAX = 120
 
 # sentinella: "la chiave non c'era nel payload" (distinta da un valore nullo)
@@ -60,111 +82,6 @@ def _warn_if_newer(raw: dict, what: str) -> None:
             version,
             SUPPORTED_VERSION,
         )
-
-EMOTIONS = ("gioia", "tristezza", "rabbia", "paura", "fiducia", "disgusto", "sorpresa", "attese")
-
-# Tutte le norme nel nostro ANEW-It normalizzato stanno su una scala 1..9
-# (verificato su data/lexicons/anew_it.tsv: min 1.1, max 9.0 su tutti i campi).
-NORMS = {
-    "valence": ("valenza", 1.0, 9.0, 2),
-    "arousal": ("arousal", 1.0, 9.0, 2),
-    "dominance": ("dominanza", 1.0, 9.0, 2),
-    "concreteness": ("concretezza", 1.0, 9.0, 2),
-    "imageability": ("immaginabilità", 1.0, 9.0, 2),
-    "familiarity": ("familiarità", 1.0, 9.0, 2),
-}
-
-
-@dataclass(frozen=True)
-class Signal:
-    """Un numero instradabile. `kind` dice dove pescarlo nell'evento."""
-
-    id: str
-    label: str
-    group: str  # "frase" | "parola" | "motore"
-    lo: float
-    hi: float
-    kind: str  # "aggregate" | "word" | "metrics"
-    path: tuple[str, ...]
-    unit: str = ""
-    digits: int = 2
-
-
-def _catalog() -> list[Signal]:
-    out: list[Signal] = []
-    for name in EMOTIONS:
-        out.append(
-            Signal(f"sentence.emotion.{name}", f"emozione {name}", "frase", 0.0, 1.0,
-                   "aggregate", ("emotions", name))
-        )
-    for key, (label, lo, hi, digits) in NORMS.items():
-        out.append(
-            Signal(f"sentence.{key}", label, "frase", lo, hi, "aggregate", (key,), digits=digits)
-        )
-    out.append(Signal("sentence.known_ratio", "parole note", "frase", 0.0, 1.0,
-                      "aggregate", ("known_ratio",)))
-
-    out.append(Signal("word.salience", "salienza", "parola", 0.0, 1.0, "word", ("emotion", "score")))
-    out.append(Signal("word.gap", "distacco", "parola", 0.0, 0.6, "word", ("emotion", "gap")))
-    for name in EMOTIONS:
-        out.append(
-            Signal(f"word.emotion.{name}", f"emozione {name}", "parola", 0.0, 1.0,
-                   "word", ("emotions", name))
-        )
-    for key, (label, lo, hi, digits) in NORMS.items():
-        out.append(Signal(f"word.{key}", label, "parola", lo, hi, "word", (key,), digits=digits))
-    out.append(Signal("word.zipf", "frequenza zipf", "parola", 0.0, 8.0, "word", ("zipf",)))
-    out.append(Signal("word.hardness", "durezza", "parola", 0.0, 1.0, "word", ("hardness",)))
-    out.append(Signal("word.sonority", "morbidezza", "parola", 0.0, 1.0, "word", ("sonority",)))
-    out.append(Signal("word.delay_ms", "ritardo parola", "parola", 0.0, 15000.0, "word",
-                      ("t", "delay_ms"), unit="ms", digits=0))
-    out.append(Signal("word.p", "confidenza", "parola", 0.0, 1.0, "word", ("t", "p")))
-
-    out.append(Signal("engine.final_ms", "latenza finale", "motore", 0.0, 2000.0,
-                      "metrics", ("final_ms",), unit="ms", digits=0))
-    out.append(Signal("engine.final_ms_avg", "latenza finale media", "motore", 0.0, 2000.0,
-                      "metrics", ("final_ms_avg",), unit="ms", digits=0))
-    out.append(Signal("engine.partial_ms", "latenza primo parziale", "motore", 0.0, 2000.0,
-                      "metrics", ("partial_ms",), unit="ms", digits=0))
-    out.append(Signal("engine.rtf", "rtf", "motore", 0.0, 1.0, "metrics", ("rtf_avg",)))
-    out.append(Signal("engine.utterances", "frasi", "motore", 0.0, 500.0,
-                      "metrics", ("utterances",), digits=0))
-    out.append(Signal("engine.rejected", "scarti", "motore", 0.0, 200.0,
-                      "metrics", ("rejected",), digits=0))
-    return out
-
-
-SIGNALS: list[Signal] = _catalog()
-SIGNAL_BY_ID: dict[str, Signal] = {s.id: s for s in SIGNALS}
-
-# libreria MIDI comoda: se manca, l'app funziona lo stesso (solo OSC)
-MIDI_CC_RESERVED = 120  # >= 120 sono channel mode: non li proponiamo come default
-
-
-def _slug(signal_id: str) -> str:
-    return "/voce/" + signal_id.replace(".", "/").replace("_", "-")
-
-
-def default_cc(index: int) -> int:
-    return 20 + (index % (MIDI_CC_RESERVED - 20))
-
-
-def default_binding(index: int, signal: Signal) -> dict:
-    return {
-        "source": {"min": signal.lo, "max": signal.hi},
-        "osc": {"on": False, "address": _slug(signal.id), "port": 0, "min": 0.0, "max": 1.0},
-        "midi": {"on": False, "channel": 1, "cc": default_cc(index), "min": 1, "max": 127},
-        "rate_hz": 20.0,
-    }
-
-
-def default_globals() -> dict:
-    return {
-        "osc": {"host": "127.0.0.1", "port": 9000},
-        "midi": {"port": ""},
-        "send_partials": True,
-    }
-
 
 # ------------------------------------------------------------------ accordi
 # Oltre ai CC continui serve un evento *discreto*: la sensazione prevalente di
@@ -269,206 +186,6 @@ def default_scenes() -> dict[str, dict]:
         SCENE_CHORDS: _scene(DOCX_CHORDS, channel=3, duration_ms=900, velocity=100),
         SCENE_SINGLE: _scene(DOCX_SINGLE, channel=4, duration_ms=400, velocity=90),
     }
-
-
-DEFAULT_BINDINGS: dict[str, dict] = {
-    s.id: default_binding(i, s) for i, s in enumerate(SIGNALS)
-}
-
-
-# ------------------------------------------------------------------ estrazione
-def _get(node, path: tuple[str, ...]):
-    for key in path:
-        if not isinstance(node, dict):
-            return None
-        node = node.get(key)
-    return node
-
-
-def extract(event: dict) -> dict[str, float | None]:
-    """Valore corrente di ogni segnale, dal payload che sta per andare in GUI.
-
-    Le norme "parola" seguono l'ultima parola di contenuto della frase in corso
-    (la stessa che la GUI mostra quando non e' bloccata su una parola).
-
-    La frase ha un valore solo quando un aggregato esiste; il motore legge le
-    metriche. Un `None` non viene mai spedito: meglio nessun messaggio di un
-    valore inventato.
-    """
-    aggregate = dict(event.get("aggregate") or {})
-    metrics = event.get("metrics") or {}
-    words = event.get("words") or []
-    if aggregate and aggregate.get("known_ratio") is None:
-        # fallback per eventi senza il calcolo di _aggregate: il denominatore
-        # sono le parole di contenuto, non tutti i token.
-        total = aggregate.get("content")
-        if total is None:
-            total = aggregate.get("words") or 0
-        aggregate["known_ratio"] = (aggregate.get("known") or 0) / total if total else None
-
-    # ogni segnale "parola" prende l'ultima parola che ha davvero quel campo
-    source = {"aggregate": aggregate, "metrics": metrics, "word": words[::-1]}
-
-    out: dict[str, float | None] = {}
-    for signal in SIGNALS:
-        bucket = source[signal.kind]
-        if signal.kind == "word":
-            value = None
-            for word in bucket:
-                value = _get(word, signal.path)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    break
-                value = None
-        else:
-            value = _get(bucket, signal.path)
-        out[signal.id] = float(value) if isinstance(value, (int, float)) else None
-    return out
-
-
-# --------------------------------------------------------------------- rimappa
-def remap(value: float, src_min: float, src_max: float, dst_min: float, dst_max: float) -> float:
-    """Taglia agli estremi (no wrap-around) e riporta sul range di destinazione."""
-    span = src_max - src_min
-    t = 0.5 if abs(span) < 1e-9 else (value - src_min) / span
-    t = min(1.0, max(0.0, t))
-    return dst_min + t * (dst_max - dst_min)
-
-
-# ----------------------------------------------------------------------- OSC
-def _osc_pad(raw: bytes) -> bytes:
-    return raw + b"\x00" * (4 - len(raw) % 4)
-
-
-def osc_message(address: str, value: float) -> bytes:
-    """OSC 1.0: indirizzo padded, typetag `,f`, float32 big-endian."""
-    return _osc_pad(address.encode("utf-8")) + _osc_pad(b",f") + struct.pack(">f", float(value))
-
-
-class OscOut:
-    def __init__(self) -> None:
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._sock.setblocking(False)
-        self.sent = 0
-        self.last_error: str | None = None
-
-    def send(self, host: str, port: int, address: str, value: float) -> bool:
-        try:
-            self._sock.sendto(osc_message(address, value), (host, int(port)))
-            self.sent += 1
-            self.last_error = None
-            return True
-        except Exception as exc:  # porta sbagliata, host irrisolvibile, rete
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            return False
-
-    def close(self) -> None:
-        try:
-            self._sock.close()
-        except Exception:
-            pass
-
-
-# ---------------------------------------------------------------------- MIDI
-class MidiOut:
-    """Wrapper tollerante su mido: senza mido/python-rtmidi la GUI lo dice."""
-
-    def __init__(self) -> None:
-        self._mido = None
-        self._port = None
-        self._port_name: str | None = None
-        self.last_error: str | None = None
-        self.sent = 0
-        try:
-            # import locale: dipendenza opzionale, non deve rompere l'avvio
-            import mido
-
-            self._mido = mido
-        except Exception as exc:
-            self.last_error = (
-                f"mido assente: installa con `pip install mido python-rtmidi` ({type(exc).__name__})"
-            )
-
-    @property
-    def available(self) -> bool:
-        return self._mido is not None
-
-    @property
-    def ready(self) -> bool:
-        return self._port is not None
-
-    @property
-    def open_name(self) -> str | None:
-        return self._port_name
-
-    def ports(self) -> list[str]:
-        if self._mido is None:
-            return []
-        try:
-            return list(self._mido.get_output_names())
-        except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            return []
-
-    def open(self, name: str | None) -> None:
-        if self._mido is None or not name:
-            return
-        if self._port is not None and self._port_name == name:
-            return
-        self.close()
-        try:
-            self._port = self._mido.open_output(name)
-            self._port_name = name
-            self.last_error = None
-            log.debug("MIDI out: %s", name)
-        except Exception as exc:
-            self._port = None
-            self._port_name = None
-            self.last_error = f"{type(exc).__name__}: {exc}"
-
-    def send_cc(self, channel: int, cc: int, value: int) -> None:
-        if self._port is None:
-            return
-        try:
-            self._port.send(
-                self._mido.Message("control_change", channel=channel, control=cc, value=value)
-            )
-            self.sent += 1
-            self.last_error = None
-        except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-
-    def send_note_on(self, channel: int, note: int, velocity: int) -> None:
-        if self._port is None:
-            return
-        try:
-            self._port.send(
-                self._mido.Message("note_on", channel=channel, note=note, velocity=velocity)
-            )
-            self.sent += 1
-            self.last_error = None
-        except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-
-    def send_note_off(self, channel: int, note: int) -> None:
-        if self._port is None:
-            return
-        try:
-            self._port.send(
-                self._mido.Message("note_off", channel=channel, note=note, velocity=0)
-            )
-            self.sent += 1
-            self.last_error = None
-        except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
-
-    def close(self) -> None:
-        if self._port is not None:
-            try:
-                self._port.close()
-            except Exception:
-                pass
-        self._port = None
-        self._port_name = None
 
 
 # -------------------------------------------------------------------- router
