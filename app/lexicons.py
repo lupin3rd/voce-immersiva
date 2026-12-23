@@ -13,11 +13,14 @@ SUBTLEX-IT Gimenes & New (2015), OSF zg7sc — CC BY-SA
 from __future__ import annotations
 
 import gzip
+import logging
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .paths import lexicons_dir
+
+log = logging.getLogger("voce.lexicons")
 
 EMOTIONS = ("gioia", "tristezza", "rabbia", "paura", "fiducia", "disgusto", "sorpresa", "attese")
 
@@ -136,6 +139,12 @@ class Lexicon:
             self._load_anew()
             self._load_subtlex()
             self.loaded = True
+            if not self.entries and not self.form_zipf and not self.lemma_zipf:
+                log.warning(
+                    "nessun lessico trovato in %s: il profilo lessicale resta vuoto "
+                    "(esegui scripts/fetch_resources.py)",
+                    self.dir,
+                )
         return self
 
     def _key(self, lemma: str, pos: str) -> str:
@@ -292,12 +301,16 @@ class Analyzer:
                 return None
 
     def _profile(self, word: str, lemma: str | None, pos: str | None) -> Entry | None:
-        key = (lemma or word, pos)
-        if key in self._cache:
-            return self._cache[key]
+        # la forma superficiale conta: il lessico la usa come ripiego quando il
+        # lemma non c'e', quindi non basta (lemma, pos) come chiave
+        key = (word, lemma or word, pos or "")
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
         entry = self.lexicon.get(word, lemma, pos)
-        if len(self._cache) < 20000:
-            self._cache[key] = entry
+        with self._lock:
+            if len(self._cache) < 20000:
+                self._cache[key] = entry
         return entry
 
     def quick(self, text: str, max_words: int = 60, timings: list[dict] | None = None) -> dict:

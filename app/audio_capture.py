@@ -45,8 +45,10 @@ class AudioCapture:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._ready = threading.Event()
         self._trim_db = 0.0
+        # ogni start() e' una generazione: il thread vecchio non deve poter
+        # scrivere lo stato (o azzerare il livello) di quello nuovo
+        self._generation = 0
         self.state = "stopped"  # stopped | opening | running | error
         self.error: str | None = None
         self.device: str | None = None
@@ -86,24 +88,49 @@ class AudioCapture:
                 "trim_db": self._trim_db,
             }
 
+    def _set(self, generation: int, **fields) -> bool:
+        """Aggiorna i campi solo se questo thread e' ancora quello corrente."""
+        with self._lock:
+            if generation != self._generation:
+                return False
+            for key, value in fields.items():
+                setattr(self, key, value)
+            return True
+
     # ---------------------------------------------------------------- ciclo
     def start(self, device: str | None, timeout: float = 4.0) -> bool:
         """Apre il dispositivo e parte. Attende che sia pronto (o in errore)."""
         self.stop()
         stop_event = threading.Event()
+        ready = threading.Event()
         self._stop = stop_event
-        self._ready = threading.Event()
+        self._generation += 1
+        generation = self._generation
         with self._lock:
             self.state = "opening"
             self.error = None
             self.level = 0.0
             self.peak = 0.0
-        self._thread = threading.Thread(
-            target=self._run, args=(device, stop_event), name="capture", daemon=True
+        thread = threading.Thread(
+            target=self._run,
+            args=(device, stop_event, ready, generation),
+            name="capture",
+            daemon=True,
         )
-        self._thread.start()
-        self._ready.wait(timeout)
-        return self.state == "running"
+        self._thread = thread
+        thread.start()
+        was_ready = ready.wait(timeout)
+        if was_ready and self.status()["state"] == "running":
+            return True
+        if not was_ready:
+            # timeout: non lasciare un thread che apre il device a sorpresa
+            stop_event.set()
+            thread.join(timeout=1.0)
+            with self._lock:
+                if generation == self._generation and self.state == "opening":
+                    self.state = "error"
+                    self.error = f"timeout: dispositivo non pronto entro {timeout:.0f}s"
+        return False
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
@@ -171,22 +198,32 @@ class AudioCapture:
                         frames_per_buffer=CHUNK,
                         input_device_index=index,
                     )
+                except Exception as exc:  # combinazione non supportata
+                    errors.append(f"{rate}Hz/{channels}ch: {type(exc).__name__}: {exc}")
+                    continue
+                try:
                     data = stream.read(CHUNK, exception_on_overflow=False)
                     samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
                     if channels > 1:
                         samples = samples.reshape(-1, channels).mean(axis=1)
                     rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
-                    if rms > 1e-6:
-                        for _, other, _, _ in opened:
-                            try:
-                                other.stop_stream()
-                                other.close()
-                            except Exception:
-                                pass
-                        return stream, rate, channels, report_index, report_name
-                    opened.append((rms, stream, rate, channels))
-                except Exception as exc:  # combinazione non supportata
+                except Exception as exc:  # stream aperto ma non leggibile: chiuderlo
+                    try:
+                        stream.stop_stream()
+                        stream.close()
+                    except Exception:
+                        pass
                     errors.append(f"{rate}Hz/{channels}ch: {type(exc).__name__}: {exc}")
+                    continue
+                if rms > 1e-6:
+                    for _, other, _, _ in opened:
+                        try:
+                            other.stop_stream()
+                            other.close()
+                        except Exception:
+                            pass
+                    return stream, rate, channels, report_index, report_name
+                opened.append((rms, stream, rate, channels))
 
         if opened:
             # stanza silenziosa (o ingresso muto): usa la prima combinazione
@@ -205,20 +242,30 @@ class AudioCapture:
             return stream, rate, channels, report_index, report_name
         raise RuntimeError("; ".join(errors[:4]) or "nessuna combinazione apribile")
 
-    def _run(self, device: str | None, stop_event: threading.Event) -> None:
-        module = self._pa()
+    def _run(
+        self,
+        device: str | None,
+        stop_event: threading.Event,
+        ready: threading.Event,
+        generation: int,
+    ) -> None:
         pa = None
         stream = None
         try:
+            module = self._pa()
             pa = module.PyAudio()
             stream, rate, channels, device_index, device_name = self._open(pa, module, device)
-            with self._lock:
-                self.rate, self.channels = rate, channels
-                self.device = device
-                self.device_index = device_index
-                self.device_name = device_name
-                self.state = "running"
-            self._ready.set()
+            if not self._set(
+                generation,
+                rate=rate,
+                channels=channels,
+                device=device,
+                device_index=device_index,
+                device_name=device_name,
+                state="running",
+            ):
+                return  # una cattura piu' nuova ha gia' preso il posto
+            ready.set()
             log.info(
                 "cattura: %s (indice %s) a %s Hz, %sch",
                 device_name or device or "predefinito",
@@ -236,9 +283,10 @@ class AudioCapture:
                 rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
                 peak = float(np.max(np.abs(samples))) if samples.size else 0.0
                 with self._lock:
-                    # attacco immediato, rilascio morbido: il meter non "sfarfalla"
-                    self.level = max(rms, self.level * 0.85)
-                    self.peak = max(peak, self.peak * 0.98)
+                    if generation == self._generation:
+                        # attacco immediato, rilascio morbido: il meter non "sfarfalla"
+                        self.level = max(rms, self.level * 0.85)
+                        self.peak = max(peak, self.peak * 0.98)
                     trim_db = self._trim_db
 
                 if trim_db:
@@ -247,11 +295,9 @@ class AudioCapture:
 
         except Exception as exc:  # dispositivo occupato, formato, feed chiuso
             log.warning("cattura interrotta: %s", exc)
-            with self._lock:
-                self.state = "error"
-                self.error = f"{type(exc).__name__}: {exc}"
+            self._set(generation, state="error", error=f"{type(exc).__name__}: {exc}")
         finally:
-            self._ready.set()
+            ready.set()
             if stream is not None:
                 try:
                     stream.stop_stream()
@@ -264,7 +310,8 @@ class AudioCapture:
                 except Exception:
                     pass
             with self._lock:
-                if self.state != "error":
-                    self.state = "stopped"
-                self.level = 0.0
-                self.peak = 0.0
+                if generation == self._generation:
+                    if self.state != "error":
+                        self.state = "stopped"
+                    self.level = 0.0
+                    self.peak = 0.0

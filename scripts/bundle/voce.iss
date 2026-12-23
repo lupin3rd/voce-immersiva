@@ -10,7 +10,7 @@
 [Setup]
 AppId={{6B2E6C1E-9B0E-4C7A-9E77-6F1E3C2A1D10}
 AppName=Voce Immersiva
-AppVersion=0.1.0
+AppVersion=0.2.0
 AppPublisher=voce immersiva
 DefaultDirName={autopf}\Voce Immersiva
 DefaultGroupName=Voce Immersiva

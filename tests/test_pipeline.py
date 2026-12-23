@@ -74,3 +74,22 @@ def test_stats_extra_puts_word_timings_under_t() -> None:
     _attach_timings(words, timings)
     assert words[0]["t"]["delay_ms"] == 100.0
     assert words[1]["t"]["delay_ms"] == 200.0
+
+
+def test_same_sentence_in_two_utterances_is_emitted_twice() -> None:
+    """Regression: la deduplica del finale non deve attraversare le frasi.
+
+    `_last_final` sopravviveva a `_on_vad_start`: dire due volte la stessa
+    frase faceva sparire il secondo finale.
+    """
+    from app.pipeline import Config, Pipeline
+
+    events: list[dict] = []
+    pipeline = Pipeline(Config(), emit=events.append)
+    for _ in range(2):
+        pipeline._on_vad_start()
+        pipeline._on_vad_stop()
+        pipeline._on_final("ciao mondo.")
+
+    finals = [e for e in events if e["type"] == "final"]
+    assert [e["text"] for e in finals] == ["ciao mondo.", "ciao mondo."]

@@ -13,9 +13,11 @@ Override da ambiente (utili nei test e nelle installazioni "portable"):
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 APP_NAME = "voce-immersiva"
@@ -146,3 +148,21 @@ def triggers_path() -> Path:
     if override:
         return Path(override).expanduser()
     return user_data_dir() / "triggers.json"
+
+
+def write_text_atomic(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Scrittura atomica: file temporaneo nella stessa cartella + os.replace.
+
+    Un crash o una scrittura concorrente non devono lasciare un JSON a metà
+    (la configurazione si perderebbe al riavvio).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise

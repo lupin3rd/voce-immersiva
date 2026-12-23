@@ -108,3 +108,13 @@ def test_explicit_data_beats_portable(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("VOCE_PORTABLE", "1")
     monkeypatch.setenv("VOCE_DATA", str(explicit))
     assert paths.user_data_dir() == explicit
+
+
+def test_write_text_atomic_leaves_no_temp_files(tmp_path) -> None:
+    target = tmp_path / "config.json"
+    paths.write_text_atomic(target, '{"a": 1}\n')
+    assert target.read_text("utf-8") == '{"a": 1}\n'
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+    # sovrascrive in modo atomico: il contenuto nuovo prende il posto del vecchio
+    paths.write_text_atomic(target, '{"a": 2}\n')
+    assert target.read_text("utf-8") == '{"a": 2}\n'

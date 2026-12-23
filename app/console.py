@@ -31,8 +31,6 @@ import urllib.request
 import webbrowser
 from dataclasses import dataclass
 
-import uvicorn
-
 # Le librerie audio/modello colorano i propri messaggi con sequenze ANSI. In una
 # console di stato il colore non serve e una riga rossa sembra un guasto: le
 # togliamo solo quando l'uscita e' un terminale.
@@ -126,6 +124,9 @@ class Health:
     clients: int
     lexicons: dict
     output_mode: str = "analisi"
+    # modello vivo (dopo un cambio a caldo non e' quello di avvio)
+    model: str = ""
+    realtime_model: str = ""
 
     @property
     def warming(self) -> bool:
@@ -146,6 +147,8 @@ def probe(host: str, port: int) -> Health | None:
         clients=int(data.get("clients") or 0),
         lexicons=data.get("lexicons") or {},
         output_mode=data.get("output_mode") or "analisi",
+        model=str(data.get("model") or ""),
+        realtime_model=str(data.get("realtime_model") or ""),
     )
 
 
@@ -190,7 +193,9 @@ def status_block(app, config, host: str, port: int, health: Health) -> list[str]
         else:
             row("modalita'", "analisi · lessici e segnali", "attivo")
 
-    model = f"{config.model} · {config.device} · {config.compute_type}"
+    model_name = health.model or config.model
+    realtime = health.realtime_model or config.realtime_model
+    model = f"{model_name} / {realtime} · {config.device} · {config.compute_type}"
     if health.mode == "demo":
         row("modello", "non serve in demo")
     elif health.ready:
@@ -229,6 +234,9 @@ def status_block(app, config, host: str, port: int, health: Health) -> list[str]
 
 # ------------------------------------------------------------------- avvio
 def run(app, config, host: str, port: int, banner: list[str], *, open_browser: bool) -> int:
+    # import locale: il modulo si puo' importare (e testare) senza uvicorn
+    import uvicorn
+
     server = uvicorn.Server(
         uvicorn.Config(app, host=host, port=port, log_level="warning", lifespan="on")
     )

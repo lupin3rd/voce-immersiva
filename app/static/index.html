@@ -32,7 +32,7 @@
 <main class="stage">
   <section class="transcript" id="transcript" aria-live="polite">
     <div class="history" id="history"></div>
-    <div class="live" id="live">
+    <div class="live" id="live" aria-live="off">
       <p class="hint">In ascolto. Parla, oppure avvia la demo: <code>voce --demo</code></p>
     </div>
   </section>
@@ -244,6 +244,6 @@
   <footer class="drawer-foot" id="routeFoot">—</footer>
 </aside>
 
-<script src="/static/app.js"></script>
+<script type="module" src="/static/app.js"></script>
 </body>
 </html>

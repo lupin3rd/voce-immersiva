@@ -61,3 +61,29 @@ def test_default_models_are_tiny_and_small() -> None:
     build = _load_build()
     assert build.parse_args([]).models == "tiny,small"
     assert build.fetch_models_names("tiny, small ,") == ["tiny", "small"]
+
+
+def test_bundle_dependencies_cover_pyproject() -> None:
+    """Il bundle installa le dipendenze a mano: non deve restare indietro."""
+    import re
+    import tomllib
+
+    root = BUILD_PY.parents[2]
+    project = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))["project"]
+    build = _load_build()
+
+    def name_of(spec: str) -> str:
+        return re.split(r"[<>=!\[;\s]", spec, maxsplit=1)[0].strip().lower()
+
+    declared = {name_of(spec) for spec in project["dependencies"]}
+    # `dev` (pytest) non fa parte del bundle
+    for extra_name, extra in project.get("optional-dependencies", {}).items():
+        if extra_name == "dev":
+            continue
+        declared |= {name_of(spec) for spec in extra}
+    bundled = {name_of(spec) for spec in build.COMMON_DEPS}
+    # installate a parte: RealtimeSTT con --no-deps, PyAudio compilata a mano
+    explicit = {"realtimestt", "pyaudio"}
+
+    missing = declared - bundled - explicit
+    assert not missing, f"dipendenze mancanti da scripts/bundle/build.py: {sorted(missing)}"

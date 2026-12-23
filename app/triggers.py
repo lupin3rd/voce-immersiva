@@ -26,6 +26,9 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
+from pathlib import Path
+
+from .store import read_json, write_json
 
 SCHEMA_VERSION = 1
 RULES_MAX = 60
@@ -261,3 +264,19 @@ def _find_last(words: list[str], phrases: tuple[tuple[str, ...], ...]) -> tuple[
                     best = (start, phrase)
                 break
     return best
+
+
+# ------------------------------------------------------------- persistenza
+def load_triggers(path: Path | None) -> dict:
+    """Regole parola → evento: dal file se c'è, altrimenti i default.
+
+    Un file illeggibile non deve impedire di andare in scena: si torna ai
+    default (le otto emozioni) e lo si scrive nel log.
+    """
+    raw = read_json(path, "regole")
+    return raw if raw is not None else default_config()
+
+
+def save_triggers(path: Path, config: dict) -> None:
+    """Scrittura atomica delle regole (un crash non lascia un JSON a meta')."""
+    write_json(path, {"version": SCHEMA_VERSION, **config}, "regole")
