@@ -8,6 +8,7 @@ Le dipendenze sono solo dalla stdlib: nessun socket, nessun thread.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 EMOTIONS = ("gioia", "tristezza", "rabbia", "paura", "fiducia", "disgusto", "sorpresa", "attese")
@@ -178,3 +179,15 @@ def remap(value: float, src_min: float, src_max: float, dst_min: float, dst_max:
     return dst_min + t * (dst_max - dst_min)
 
 
+# ------------------------------------------------------------- numeri
+def _num(value, default: float) -> float:
+    """Il JSON arriva dal browser: un campo vuoto o sporco non deve rompere tutto."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return default if math.isnan(number) else number
+
+
+def _clamp(value, lo, hi):
+    return max(lo, min(hi, value))
