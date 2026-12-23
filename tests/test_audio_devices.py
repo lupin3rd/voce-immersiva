@@ -225,3 +225,78 @@ def test_virtual_alsa_plugins_not_recommended_under_pipewire(monkeypatch) -> Non
     assert sysdef.recommended is False
     assert "virtuale" in sysdef.note
     assert next(d for d in out if d.name == "pulse").recommended is True
+
+
+def test_probe_safe_reads_the_result_even_if_the_queue_is_slow(monkeypatch) -> None:
+    """Regression: dopo la join il feeder puo' consegnare in ritardo.
+
+    Con `get_nowait()` il probe tornava "terminato senza risultato"; il wrapper
+    ora aspetta il risultato con un timeout.
+    """
+    import multiprocessing
+    import queue
+    import threading
+    import time
+
+    from app.audio_devices import Probe, ProbeAttempt, probe_input_device_safe
+
+    result = Probe(0, True, [ProbeAttempt(16000, 1, True, rms=0.05)])
+
+    class SlowQueue:
+        def __init__(self) -> None:
+            self._value = None
+            self._ready_at = 0.0
+
+        def put(self, item) -> None:
+            self._value = item
+            self._ready_at = time.monotonic() + 0.05
+
+        def get_nowait(self):
+            raise queue.Empty
+
+        def get(self, timeout=None):
+            deadline = time.monotonic() + (timeout if timeout is not None else 60.0)
+            while time.monotonic() < deadline:
+                if self._value is not None and time.monotonic() >= self._ready_at:
+                    return self._value
+                time.sleep(0.005)
+            raise queue.Empty
+
+    q = SlowQueue()
+
+    class FakeProcess:
+        def __init__(self, target=None, args=(), daemon=None) -> None:
+            self._args = args
+            self._thread: threading.Thread | None = None
+
+        def start(self) -> None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+        def _run(self) -> None:
+            self._args[1].put(result)  # il worker e' finto: nessun device vero
+
+        def join(self, timeout=None) -> None:
+            if self._thread is not None:
+                self._thread.join(timeout)
+
+        def is_alive(self) -> bool:
+            return bool(self._thread and self._thread.is_alive())
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    class FakeContext:
+        def Queue(self):
+            return q
+
+        def Process(self, target=None, args=(), daemon=None):
+            return FakeProcess(target, args, daemon)
+
+    monkeypatch.setattr(multiprocessing, "get_context", lambda name: FakeContext())
+    probe = probe_input_device_safe(0, timeout=2.0)
+    assert probe.ok is True
+    assert probe.best is not None and probe.best.rms == 0.05

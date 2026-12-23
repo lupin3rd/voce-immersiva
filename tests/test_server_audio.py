@@ -319,3 +319,12 @@ def test_health_reports_the_live_model(demo_client: TestClient) -> None:
     body = demo_client.get("/health").json()
     assert body["model"] == "tiny"
     assert body["realtime_model"] == "tiny"
+
+
+def test_gui_is_served_as_module_and_logic_is_reachable(demo_client: TestClient) -> None:
+    """Il browser deve poter caricare app.js come modulo ES e importare logic.js."""
+    page = demo_client.get("/")
+    assert 'type="module"' in page.text
+    logic = demo_client.get("/static/logic.js")
+    assert logic.status_code == 200
+    assert "export" in logic.text
