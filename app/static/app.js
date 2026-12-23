@@ -1,26 +1,23 @@
 // GUI minimale: riceve eventi dal recognizer via WebSocket e disegna
 // trascrizione + profilo lessicale di ogni parola. Nessuna dipendenza.
+// Le funzioni pure (formattazione, nastro, note) stanno in logic.js.
 
-const HUES = {
-  gioia: 44,
-  tristezza: 212,
-  rabbia: 356,
-  paura: 276,
-  fiducia: 146,
-  disgusto: 86,
-  sorpresa: 190,
-  attese: 320,
-};
-const LABELS = {
-  gioia: "gioia",
-  tristezza: "tristezza",
-  rabbia: "rabbia",
-  paura: "paura",
-  fiducia: "fiducia",
-  disgusto: "disgusto",
-  sorpresa: "sorpresa",
-  attese: "attesa",
-};
+import {
+  HUES,
+  LABELS,
+  OUT_KINDS,
+  actionSummary,
+  fmt,
+  formatQuality,
+  modelOptionLabel,
+  notesToText,
+  outText,
+  outTime,
+  overlapLabel,
+  parseNotes,
+  setPath,
+  textToNotes,
+} from "./logic.js";
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -122,8 +119,6 @@ const state = {
 };
 
 // ---------------------------------------------------------------- helpers
-const fmt = (v, d = 2) => (v === null || v === undefined ? "—" : Number(v).toFixed(d));
-
 function setVar(node, name, value) {
   node.style.setProperty(name, value);
 }
@@ -265,17 +260,6 @@ function gauge(label, value, min, max) {
   track.append(fill);
   wrap.append(name, track);
   return wrap;
-}
-
-function formatQuality(q) {
-  if (!q) return "";
-  const bits = [];
-  if (q.avg_logprob !== null && q.avg_logprob !== undefined) bits.push(`lp ${q.avg_logprob}`);
-  if (q.no_speech_prob !== null && q.no_speech_prob !== undefined) bits.push(`p_ns ${q.no_speech_prob}`);
-  if (q.compression_ratio !== null && q.compression_ratio !== undefined) bits.push(`cr ${q.compression_ratio}`);
-  if (q.unknown_ratio !== null && q.unknown_ratio !== undefined) bits.push(`voc ${q.unknown_ratio}`);
-  if (q.rms !== null && q.rms !== undefined) bits.push(`rms ${q.rms}`);
-  return bits.join(" · ");
 }
 
 function renderTiming(words) {
@@ -640,17 +624,6 @@ const GROUPS = [
   ["motore", "motore"],
 ];
 
-function setPath(obj, path, value) {
-  const keys = path.split(".");
-  const last = keys.pop();
-  let node = obj;
-  for (const k of keys) {
-    if (node[k] === undefined || node[k] === null) node[k] = {};
-    node = node[k];
-  }
-  node[last] = value;
-}
-
 function routeActiveCount() {
   return Object.values(route.bindings).filter((b) => b.osc.on || b.midi.on).length;
 }
@@ -962,29 +935,6 @@ async function refreshPorts() {
 // Il nastro non indovina: legge quello che il thread di uscita ha spedito
 // davvero (OSC, CC, note on/off) e gli errori. Serve a rispondere in scena a
 // "lo sta mandando?" senza un sniffer di rete aperto di fianco.
-const OUT_KINDS = { osc: "OSC", cc: "CC", on: "NOTE", off: "OFF", error: "ERR", gap: "…" };
-
-function outTime(t) {
-  const d = new Date(Number(t) * 1000);
-  const p = (n, w = 2) => String(n).padStart(w, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
-}
-
-function outText(e) {
-  switch (e.kind) {
-    case "osc":
-      return `${e.host}:${e.port} ${e.address} ${Number(e.value).toFixed(3)}`;
-    case "cc":
-      return `canale ${e.channel} · CC ${e.cc} = ${e.value}`;
-    case "on":
-      return `canale ${e.channel} · nota ${e.note} on · v${e.velocity}`;
-    case "off":
-      return `canale ${e.channel} · nota ${e.note} off`;
-    default:
-      return `${e.channel ? `${e.channel}: ` : ""}${e.text || ""}`;
-  }
-}
-
 function outLine(e) {
   const li = document.createElement("li");
   li.className = `out-line ${e.kind}`;
@@ -1158,24 +1108,6 @@ async function saveTriggers() {
   } catch (err) {
     el.trigStatus.textContent = `non salvate: ${err}`;
   }
-}
-
-function notesToText(notes) {
-  return (notes || []).join(" ");
-}
-
-function textToNotes(text) {
-  return (text.match(/\d+/g) || [])
-    .map((n) => Number(n))
-    .filter((n) => n >= 0 && n <= 127)
-    .slice(0, 8);
-}
-
-function actionSummary(action) {
-  if (!action) return "—";
-  if (action.kind === "cc") return `CC ${action.cc} = ${action.value} · ch${action.channel}`;
-  const notes = (action.notes || []).join(" ");
-  return `${notes || "nessuna nota"} · ch${action.channel}`;
 }
 
 function triggerRow(rule, index) {
@@ -1439,12 +1371,6 @@ async function loadModel() {
   }
 }
 
-function modelOptionLabel(item) {
-  if (!item.bundled) return `${item.id} · da scaricare`;
-  const size = item.bytes ? ` · ${Math.round(item.bytes / 1e6)} MB` : "";
-  return `${item.id} · a bordo${size}`;
-}
-
 function fillModelSelect(select, current) {
   if (!select) return;
   select.replaceChildren();
@@ -1589,8 +1515,7 @@ function noteRow(name, program) {
     queueSave();
   });
   notes.addEventListener("input", () => {
-    const parsed = (notes.value.match(/\d+/g) || []).map(Number).filter((n) => n >= 0 && n <= 127);
-    current().notes = [...new Set(parsed)].slice(0, 8);
+    current().notes = parseNotes(notes.value);
     renderNotesStatus();
     queueSave();
   });
@@ -1603,10 +1528,6 @@ function noteRow(name, program) {
   sync();
   row.append(label, notes, test);
   return row;
-}
-
-function overlapLabel(mode) {
-  return { replace: "sostituisci", add: "aggiungi", latch: "latch" }[mode] || "sostituisci";
 }
 
 async function releaseNotes() {
