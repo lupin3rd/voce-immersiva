@@ -116,7 +116,6 @@ const state = {
   follow: true,
   selected: null, // {word, key}
   currentKey: null,
-  finals: [],
   latencies: [],
   metrics: {},
   count: 0,
@@ -403,7 +402,23 @@ function setState(name) {
 }
 
 // ------------------------------------------------------------------- flow
+// I parziali arrivano 5-20 volte al secondo: si disegna al massimo una volta
+// per frame (requestAnimationFrame), sempre con l'ultimo arrivato.
+let partialQueued = null;
+let partialRaf = 0;
+
 function onPartial(event) {
+  partialQueued = event;
+  if (partialRaf) return;
+  partialRaf = requestAnimationFrame(() => {
+    partialRaf = 0;
+    const pending = partialQueued;
+    partialQueued = null;
+    if (pending) renderPartial(pending);
+  });
+}
+
+function renderPartial(event) {
   state.currentKey = `p${event.seq}`;
   renderLine(el.live, event.words || [], state.currentKey, "line");
   renderAggregate(event.aggregate);
@@ -423,15 +438,23 @@ function onPartial(event) {
 }
 
 function onFinal(event) {
+  // un parziale in coda non deve ridisegnare il rigo live dopo che il finale
+  // l'ha appena svuotato
+  if (partialRaf) {
+    cancelAnimationFrame(partialRaf);
+    partialRaf = 0;
+    partialQueued = null;
+  }
   const words = event.words || [];
-  if (!words.length) return;
-  const key = `f${event.seq}`;
-  const box = document.createElement("div");
-  renderLine(box, words, key, "line hist");
-  el.history.append(box.firstChild);
-  while (el.history.children.length > 10) el.history.firstChild.remove();
+  if (words.length) {
+    const key = `f${event.seq}`;
+    const box = document.createElement("div");
+    renderLine(box, words, key, "line hist");
+    el.history.append(box.firstChild);
+    while (el.history.children.length > 10) el.history.firstChild.remove();
+  }
 
-  // la frase e' passata in cronologia: il rigo live si svuota
+  // la frase e' passata in cronologia: il rigo live si svuota comunque
   el.live.replaceChildren();
 
   renderAggregate(event.aggregate);
@@ -441,7 +464,7 @@ function onFinal(event) {
   routeValues(event.signals);
   pushLatency(event.final_ms);
 
-  if (state.follow) {
+  if (state.follow && words.length) {
     const know = words.filter((w) => w.known && w.emotion);
     if (know.length) renderWord(know[know.length - 1]);
   }
@@ -484,6 +507,13 @@ function onHello(msg) {
   onConfig(msg.config || {});
   (msg.history || []).forEach((ev) => onFinal(ev));
   if (msg.last_reject) onRejected(msg.last_reject);
+  // riconnessione: il server puo' essere ripartito con un'altra configurazione
+  if (route.open) {
+    loadRouting();
+    loadAudio();
+    loadModel();
+    loadTriggers();
+  }
 }
 
 function scrollEnd() {
@@ -610,7 +640,6 @@ const GROUPS = [
   ["motore", "motore"],
 ];
 
-const getPath = (obj, path) => path.split(".").reduce((o, k) => (o == null ? o : o[k]), obj);
 function setPath(obj, path, value) {
   const keys = path.split(".");
   const last = keys.pop();
@@ -1009,10 +1038,8 @@ async function pollOutbound(reset = false) {
     if (seq < outbound.seq) {
       // il server e' ripartito: il suo nastro ricomincia da zero
       el.outLog.replaceChildren();
-      outbound.seq = 0;
-    } else {
-      outbound.seq = seq;
     }
+    outbound.seq = seq;
     for (const entry of data.entries || []) outLine(entry);
     renderOutStats(data);
   } catch (err) {
@@ -1103,16 +1130,19 @@ function queueTrigSave() {
 }
 
 async function saveTriggers() {
+  // una regola senza parole e' una bozza: il server la scarta (per progetto),
+  // quindi non si manda e resta locale finche' non si scrive la parola
+  const ready = route.triggers.rules.filter((r) => (r.words || []).length > 0);
   try {
     const res = await fetch("/api/triggers", {
       method: "PUT",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled: route.triggers.enabled, rules: route.triggers.rules }),
+      body: JSON.stringify({ enabled: route.triggers.enabled, rules: ready }),
     });
     const data = await res.json();
     el.trigStatus.textContent = data.ok
-      ? `${route.triggers.rules.length} regole · ${route.triggers.enabled ? "attive" : "spente"}`
+      ? `${ready.length} regole · ${route.triggers.enabled ? "attive" : "spente"}`
       : `non salvate: ${data.error || "errore"}`;
   } catch (err) {
     el.trigStatus.textContent = `non salvate: ${err}`;
@@ -1747,14 +1777,15 @@ function routeValues(signals, force = false) {
   if (!route.loaded || (!signals && !force)) return;
   for (const [id, entry] of route.rows) {
     const v = route.values[id];
-    if (v === null || v === undefined) {
-      entry.value.textContent = "—";
-      entry.value.classList.add("none");
-      continue;
-    }
-    entry.value.classList.remove("none");
-    entry.value.textContent =
-      Number(v).toFixed(entry.signal.digits ?? 2) + (entry.signal.unit ? ` ${entry.signal.unit}` : "");
+    const empty = v === null || v === undefined;
+    const text = empty
+      ? "—"
+      : Number(v).toFixed(entry.signal.digits ?? 2) +
+        (entry.signal.unit ? ` ${entry.signal.unit}` : "");
+    if (entry.shown === text) continue; // niente scritture DOM inutili
+    entry.shown = text;
+    entry.value.textContent = text;
+    entry.value.classList.toggle("none", empty);
   }
 }
 
