@@ -46,6 +46,21 @@ LOG_MAX = 120
 # sentinella: "la chiave non c'era nel payload" (distinta da un valore nullo)
 _UNSET = object()
 
+# versione dei file di configurazione che sappiamo leggere
+SUPPORTED_VERSION = 1
+
+
+def _warn_if_newer(raw: dict, what: str) -> None:
+    """Un file scritto da una versione futura si prova a leggere, ma lo si dice."""
+    version = raw.get("version")
+    if isinstance(version, int) and version > SUPPORTED_VERSION:
+        log.warning(
+            "%s di una versione piu' nuova (%s > %s): provo a leggerlo comunque",
+            what,
+            version,
+            SUPPORTED_VERSION,
+        )
+
 EMOTIONS = ("gioia", "tristezza", "rabbia", "paura", "fiducia", "disgusto", "sorpresa", "attese")
 
 # Tutte le norme nel nostro ANEW-It normalizzato stanno su una scala 1..9
@@ -481,6 +496,9 @@ class Router:
         self._log: deque = deque(maxlen=LOG_MAX)
         self._log_seq = 0
         self._errors: dict[str, str] = {}
+        # il nastro lo scrive il thread outbound ma lo legge il loop asyncio
+        # (e `fire` ci scrive dal loop): seq e append devono essere atomici
+        self._monitor_lock = threading.Lock()
         # stato del trigger degli accordi: cambia solo quando si manda un accordo
         self.note_seq = 0
         self.last_note: dict | None = None
@@ -510,6 +528,7 @@ class Router:
     def _install(self, raw: dict, *, save: bool) -> None:
         """Installa un payload parziale: le sezioni assenti restano com'erano."""
         raw = raw if isinstance(raw, dict) else {}
+        _warn_if_newer(raw, "routing")
         globals_ = copy.deepcopy(self.globals)
         for section in ("osc", "midi"):
             incoming = raw.get(section)
@@ -639,29 +658,38 @@ class Router:
     # ---------------------------------------------------------------- monitor
     def _record(self, kind: str, **fields) -> None:
         """Annota un messaggio uscito (o un errore): la GUI lo mostra."""
-        self._log_seq += 1
-        entry = {"seq": self._log_seq, "t": round(time.time(), 3), "kind": kind}
-        entry.update(fields)
-        self._log.append(entry)
+        with self._monitor_lock:
+            self._log_seq += 1
+            entry = {"seq": self._log_seq, "t": round(time.time(), 3), "kind": kind}
+            entry.update(fields)
+            self._log.append(entry)
 
     def _check_error(self, kind: str, holder) -> None:
         """Un errore nuovo (non ripetuto a ogni messaggio) finisce nel nastro."""
         error = getattr(holder, "last_error", None)
         if not error:
-            self._errors.pop(kind, None)
+            with self._monitor_lock:
+                self._errors.pop(kind, None)
             return
-        if self._errors.get(kind) == error:
-            return
-        self._errors[kind] = error
+        with self._monitor_lock:
+            if self._errors.get(kind) == error:
+                return
+            self._errors[kind] = error
         self._record("error", channel=kind, text=error)
 
     def tail(self, since: int = 0, limit: int = LOG_MAX) -> dict:
         """Messaggi con `seq > since`, piu' i totali: la GUI li consuma a poll."""
-        entries = [e for e in list(self._log) if e["seq"] > since]
-        now = time.time()
-        recent = sum(1 for e in list(self._log) if now - e["t"] <= 2.0)
+        with self._monitor_lock:
+            log = list(self._log)
+            seq = self._log_seq
+            now = time.time()
+            recent = sum(1 for e in log if now - e["t"] <= 2.0)
+        entries = [e for e in log if e["seq"] > since]
         return {
-            "seq": self._log_seq,
+            "seq": seq,
+            # primo seq ancora in memoria: se > since+1 la GUI sa di aver perso
+            # dei messaggi (es. pausa lunga con il deque ruotato)
+            "oldest": log[0]["seq"] if log else seq + 1,
             "entries": entries[-limit:],
             "rate": round(recent / 2.0, 1),
             "totals": {"osc": self.osc.sent, "midi": self.midi.sent},
@@ -775,6 +803,7 @@ class Router:
                 log.warning("scene illeggibili (%s): uso i default", exc)
                 raw = None
             if isinstance(raw, dict):
+                _warn_if_newer(raw, "scene")
                 incoming = raw.get("scenes")
                 scenes: dict[str, dict] = {}
                 if isinstance(incoming, dict):
@@ -1039,6 +1068,8 @@ class Router:
                     timeline = self._schedule_chord(
                         timeline, channel, notes, velocity, duration, overlap, strum_ms
                     )
+                elif kind == "quit":
+                    break
             except Exception:
                 log.exception("invio outbound fallito")
         # chiusura: nessuna nota deve restare premuta nel synth
@@ -1097,12 +1128,24 @@ class Router:
         return timeline
 
     def close(self) -> None:
-        """Chiude mandando prima i note_off ancora pendenti."""
-        self._stop.set()
+        """Chiude mandando prima i note_off ancora pendenti.
+
+        Si accoda un `release` + `quit` e si aspetta che il thread li abbia
+        smaltiti: chiudere subito socket/porta MIDI mentre la coda ha ancora
+        dentro un note_off lascerebbe la nota appesa nel synth.
+        """
+        self._push(("release",))
+        self._push(("quit",))
         try:
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=2.0)
         except Exception:
             pass
+        self._stop.set()
+        if self._thread.is_alive():
+            try:
+                self._thread.join(timeout=0.5)
+            except Exception:
+                pass
         self.osc.close()
         self.midi.close()
 

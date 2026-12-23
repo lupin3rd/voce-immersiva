@@ -269,6 +269,7 @@ def test_successful_model_switch_is_persisted(live_client) -> None:
     saved = json.loads(settings.read_text("utf-8"))
     assert saved["model"] == "small"
     assert saved["realtime_model"] == "tiny"
+    assert client.get("/health").json()["model"] == "small"
 
 
 def test_failed_model_switch_is_not_saved_and_rolls_back(live_client) -> None:

@@ -313,3 +313,9 @@ def test_audio_switch_failure_restores_the_previous_device(monkeypatch) -> None:
         assert pipeline.config.input_device == "ALSA|Microfono interno"
         # dopo il fallimento si riprova il dispositivo precedente
         assert pipeline.restarts[-1] == "ALSA|Microfono interno"
+
+
+def test_health_reports_the_live_model(demo_client: TestClient) -> None:
+    body = demo_client.get("/health").json()
+    assert body["model"] == "tiny"
+    assert body["realtime_model"] == "tiny"

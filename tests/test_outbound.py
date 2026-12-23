@@ -265,3 +265,13 @@ def test_full_queue_never_drops_notes_or_release(monitor: Router) -> None:
     assert "notes" in kinds
     assert "release" in kinds
     assert kinds.count("osc") == 1  # uno dei due continui e' stato scartato
+
+
+def test_tail_reports_the_oldest_retained_seq(monitor: Router) -> None:
+    """La GUI capisce se in pausa il deque ha ruotato e ha perso messaggi."""
+    monitor.bindings["word.salience"]["midi"]["on"] = True
+    monitor._dispatch("word.salience", 0.5)
+    wait_for(lambda: monitor.tail(0)["entries"])
+    body = monitor.tail(0)
+    assert body["oldest"] == 1
+    assert body["seq"] >= 1

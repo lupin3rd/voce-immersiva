@@ -390,6 +390,7 @@ def create_app(
 
     @app.get("/health")
     async def health() -> JSONResponse:
+        cfg = config_payload()
         return JSONResponse(
             {
                 "ok": True,
@@ -398,8 +399,10 @@ def create_app(
                 "clients": len(hub.clients),
                 "ready": pipeline.ready if pipeline is not None else True,
                 "state": pipeline.state if pipeline is not None else "demo",
-                "input_device": current_input(),
-                "trim_db": current_trim(),
+                "model": cfg["model"],
+                "realtime_model": cfg["realtime_model"],
+                "input_device": cfg["input_device"],
+                "trim_db": cfg["trim_db"],
                 "lexicons": lexicons.stats,
             }
         )
